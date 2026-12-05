@@ -1,0 +1,8 @@
+ligatures: != === => -> <= >= :: |> <!-- ...
+wide: 漢字 かな 한글 ok
+emoji: 😀 🚀 ✅ ok
+box: ┌─┬─┐ ╭──╮ │ ├─┼─┤ └─┴─┘ ╰──╯
+blocks: ▁▂▃▄▅▆▇█ ▏▎▍▌▋▊▉ ▀▐
+powerline:  x  x  x  icons:   
+accents: é ñ ü å ø ç
+less-than: a < b << c

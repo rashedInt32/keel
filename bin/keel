@@ -1,0 +1,28 @@
+#!/bin/sh
+# keel [PATH] : open or focus a Keel window.
+#   keel            the current folder
+#   keel DIR        that folder
+#   keel FILE       that file, in the current folder's window
+# A thin wrapper over macOS `open`. It returns at once.
+APP="$HOME/Applications/Keel.app"
+if [ ! -d "$APP" ]; then
+  echo "keel: $APP is not installed. Run build.sh install in the keel repo." >&2
+  exit 1
+fi
+if [ $# -gt 1 ]; then
+  echo "usage: keel [PATH]" >&2
+  exit 2
+fi
+target=${1:-.}
+if [ ! -e "$target" ]; then
+  echo "keel: $target does not exist. Open the folder and use :e to create it." >&2
+  exit 1
+fi
+here=$(pwd -P)
+if [ -d "$target" ]; then
+  # Absolute, so a name that starts with a dash is never read as an option.
+  dir=$(cd -- "$target" && pwd -P) || exit 1
+  exec open -a "$APP" "$dir"
+fi
+dir=$(cd -- "$(dirname -- "$target")" && pwd -P) || exit 1
+exec open -a "$APP" "$here" "$dir/$(basename -- "$target")"

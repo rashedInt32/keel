@@ -1,0 +1,438 @@
+import AppKit
+
+// One window, one project folder, one nvim.
+final class EditorController: NSObject, NSWindowDelegate {
+    let folder: String
+    let window: NSWindow
+    private(set) var view: EditorView
+    private let opts: Options
+    private let scale: CGFloat
+    private weak var app: AppDelegate?
+    private var initialFiles: [String]
+    private var kvo: NSKeyValueObservation?
+    private var gone = false
+
+    init(folder: String, files: [String], opts: Options, app: AppDelegate) {
+        self.folder = folder
+        self.opts = opts
+        self.app = app
+        initialFiles = files
+        scale = opts.scale ?? NSScreen.main?.backingScaleFactor ?? 2
+        let name = (folder as NSString).lastPathComponent
+        let f = opts.frame ?? CGRect(x: 160, y: 160, width: 1400, height: 900)
+        window = NSWindow(
+            contentRect: f, styleMask: [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView],
+            backing: .buffered, defer: false)
+        view = EditorView(frame: CGRect(origin: .zero, size: f.size), opts: opts, scale: scale, title: name)
+        super.init()
+        window.titlebarAppearsTransparent = true
+        window.titleVisibility = .hidden
+        window.title = name
+        window.isReleasedWhenClosed = false
+        window.delegate = self
+        window.tabbingIdentifier = "keel"
+        window.contentView = view
+        window.backgroundColor = NSColor(cgColor: view.raster.cg(view.model.defBg))
+        if !opts.testMode {
+            // Each folder remembers where its window was.
+            let auto = "keel " + folder
+            if !window.setFrameUsingName(auto) { window.center() }
+            window.setFrameAutosaveName(auto)
+        }
+        wire()
+        kvo = window.observe(\.contentLayoutRect) { [weak self] _, _ in self?.updateInsets() }
+        updateInsets()
+    }
+
+    private func wire() {
+        view.onCellSize = { [weak self] in
+            guard let self else { return }
+            // Resizing snaps to whole cells, so the bottom gap never changes.
+            self.window.contentResizeIncrements = NSSize(width: self.view.raster.cellW, height: self.view.raster.cellH)
+        }
+        view.onCellSize?()
+        view.nvim.onExit = { [weak self] status, signaled in self?.nvimExited(status, signaled) }
+    }
+
+    // The title text lines up with the window buttons. The grid starts below the title
+    // bar, and below the tab bar when macOS shows one.
+    private func updateInsets() {
+        if opts.testMode { return }
+        view.topInset = max(0, window.frame.height - window.contentLayoutRect.maxY)
+        if let b = window.standardWindowButton(.closeButton) {
+            view.titleCenter = window.frame.height - b.convert(b.bounds, to: nil).midY
+        }
+    }
+
+    func start() {
+        ShellEnv.shared.whenReady { [weak self] env in
+            guard let self, !self.gone else { return }
+            guard let path = self.opts.nvimPath ?? ShellEnv.findNvim(env) else {
+                self.fail("Keel cannot find nvim", "It looked in your shell's PATH, /opt/homebrew/bin and /usr/local/bin.")
+                return
+            }
+            var args = self.opts.nvimArgs
+            if !self.initialFiles.isEmpty { args += ["--"] + self.initialFiles }
+            self.initialFiles = []
+            do {
+                try self.view.start(nvimPath: path, args: args, cwd: self.folder, env: env)
+            } catch {
+                self.fail("Keel cannot start nvim", "\(path): \(error.localizedDescription)")
+                return
+            }
+            self.app?.started(self)
+        }
+    }
+
+    func focus() {
+        if window.isMiniaturized { window.deminiaturize(nil) }
+        window.makeKeyAndOrderFront(nil)
+        window.makeFirstResponder(view)
+    }
+
+    // Asks nvim to quit. With unsaved buffers nvim shows its own prompt, and the window stays.
+    func requestClose() {
+        if view.nvim.isRunning {
+            view.nvim.notify("nvim_command", [.str("confirm qa")])
+        } else if window.attachedSheet == nil {
+            close()
+        }
+    }
+
+    private func close() {
+        if gone { return }
+        gone = true
+        view.teardown()
+        view.nvim.kill()
+        window.close()
+        app?.remove(self)
+    }
+
+    private func nvimExited(_ status: Int32, _ signaled: Bool) {
+        if opts.testMode {
+            print("nvim-exit status=\(status) signaled=\(signaled)")
+            app?.finish()
+            return
+        }
+        if gone { return }
+        if status == 0 && !signaled {
+            close()
+            return
+        }
+        var info = signaled ? "A signal ended it (number \(status))." : "It exited with code \(status)."
+        info += " Unsaved changes in this window may be lost."
+        let tail = String(view.nvim.stderrTail.trimmingCharacters(in: .whitespacesAndNewlines).suffix(600))
+        if !tail.isEmpty { info += "\n\n" + tail }
+        ask("nvim stopped unexpectedly", info, first: "Reopen") { [weak self] again in
+            if again { self?.restart() } else { self?.close() }
+        }
+    }
+
+    private func fail(_ title: String, _ info: String) {
+        if opts.testMode {
+            FileHandle.standardError.write("\(title): \(info)\n".data(using: .utf8)!)
+            exit(1)
+        }
+        ask(title, info, first: nil) { [weak self] _ in self?.close() }
+    }
+
+    private func ask(_ title: String, _ info: String, first: String?, _ done: @escaping (Bool) -> Void) {
+        let a = NSAlert()
+        a.alertStyle = .warning
+        a.messageText = title
+        a.informativeText = info
+        if let first { a.addButton(withTitle: first) }
+        a.addButton(withTitle: "Close Window")
+        a.beginSheetModal(for: window) { r in done(first != nil && r == .alertFirstButtonReturn) }
+    }
+
+    // A fresh nvim in the same window.
+    private func restart() {
+        view.teardown()
+        let v = EditorView(frame: view.frame, opts: opts, scale: scale, title: view.title)
+        view = v
+        window.contentView = v
+        wire()
+        updateInsets()
+        window.makeFirstResponder(v)
+        start()
+    }
+
+    // MARK: NSWindowDelegate
+
+    func windowShouldClose(_ sender: NSWindow) -> Bool {
+        requestClose()
+        return false
+    }
+
+    func windowWillClose(_ n: Notification) {
+        if gone { return }
+        gone = true
+        view.teardown()
+        view.nvim.kill()
+        app?.remove(self)
+    }
+
+    func windowDidBecomeKey(_ n: Notification) {
+        window.makeFirstResponder(view)
+        view.refreshTunables()
+        app?.active(self)
+    }
+}
+
+final class AppDelegate: NSObject, NSApplicationDelegate {
+    let opts: Options
+    private(set) var controllers: [EditorController] = []
+    private var timers: [Timer] = []
+    private var done = false
+    private let lastFolderKey = "lastFolder"
+
+    init(opts: Options) { self.opts = opts }
+
+    func applicationWillFinishLaunching(_ n: Notification) {
+        if !opts.testMode { NSApp.mainMenu = buildMenu() }
+    }
+
+    func applicationDidFinishLaunching(_ n: Notification) {
+        if opts.testMode { runTest() }
+    }
+
+    // MARK: opening
+
+    // `keel .`, `keel file`, a Finder drop, or any other app's open request.
+    func application(_ application: NSApplication, open urls: [URL]) {
+        if opts.testMode { return }
+        var folders: [String] = []
+        var files: [String] = []
+        for u in urls.prefix(32) {
+            switch validateOpenURL(u) {
+            case .folder(let p): if !folders.contains(p) { folders.append(p) }
+            case .file(let p): if !files.contains(p) { files.append(p) }
+            case nil: break
+            }
+        }
+        if folders.count == 1 {
+            // The `keel` command sends the current folder with the file: the file opens there.
+            openFolder(folders[0], files: files, asTab: true)
+            return
+        }
+        for f in folders { openFolder(f, files: [], asTab: true) }
+        for file in files {
+            // Otherwise a file joins the window whose folder holds it, deepest first.
+            let home = controllers.filter { file.hasPrefix($0.folder + "/") }.max { $0.folder.count < $1.folder.count }
+            if let home {
+                openFolder(home.folder, files: [file], asTab: true)
+            } else {
+                openFolder((file as NSString).deletingLastPathComponent, files: [file], asTab: true)
+            }
+        }
+    }
+
+    // Launched with nothing to open (Dock, hotkey): go back to the last folder.
+    func applicationOpenUntitledFile(_ sender: NSApplication) -> Bool {
+        if opts.testMode { return true }
+        if let last = UserDefaults.standard.string(forKey: lastFolderKey),
+           case .folder(let p)? = validateOpenURL(URL(fileURLWithPath: last)) {
+            openFolder(p, files: [], asTab: true)
+        } else {
+            pickFolder(asTab: false)
+        }
+        return true
+    }
+
+    func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool { true }
+
+    func openFolder(_ folder: String, files: [String], asTab: Bool) {
+        if let c = controllers.first(where: { $0.folder == folder }) {
+            c.focus()
+            for f in files { c.view.edit(f) }
+            NSApp.activate(ignoringOtherApps: true)
+            return
+        }
+        let host = NSApp.keyWindow.flatMap { w in controllers.first { $0.window === w } } ?? controllers.last
+        let c = EditorController(folder: folder, files: files, opts: opts, app: self)
+        controllers.append(c)
+        if asTab, let host { host.window.addTabbedWindow(c.window, ordered: .above) }
+        c.focus()
+        NSApp.activate(ignoringOtherApps: true)
+        c.start()
+    }
+
+    private func pickFolder(asTab: Bool) {
+        let p = NSOpenPanel()
+        p.canChooseDirectories = true
+        p.canChooseFiles = false
+        p.allowsMultipleSelection = false
+        p.prompt = "Open"
+        p.message = "Choose a project folder"
+        guard p.runModal() == .OK, let url = p.url, case .folder(let path)? = validateOpenURL(url) else {
+            // Nothing chosen and nothing open: there is nothing to keep running for.
+            if controllers.isEmpty { NSApp.terminate(nil) }
+            return
+        }
+        openFolder(path, files: [], asTab: asTab)
+    }
+
+    @objc func openFolderPanel(_ sender: Any?) { pickFolder(asTab: false) }
+    @objc func newTab(_ sender: Any?) { pickFolder(asTab: true) }
+    // The "+" in the tab bar.
+    @objc func newWindowForTab(_ sender: Any?) { pickFolder(asTab: true) }
+
+    func started(_ c: EditorController) {
+        if opts.testMode {
+            let v = c.view
+            print("info font=\"\(v.raster.fontFamily)\" cell=\(v.raster.cellW)x\(v.raster.cellH) grid=\(v.cols)x\(v.rows) pid=\(ProcessInfo.processInfo.processIdentifier) nvim=\(v.nvim.pid)")
+            fflush(stdout)
+        }
+    }
+
+    func active(_ c: EditorController) {
+        if !opts.testMode { UserDefaults.standard.set(c.folder, forKey: lastFolderKey) }
+    }
+
+    func remove(_ c: EditorController) {
+        controllers.removeAll { $0 === c }
+    }
+
+    // MARK: quitting
+
+    func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { !opts.testMode }
+
+    // Cmd+Q asks every nvim to quit. Each window closes when its nvim agrees, and the
+    // app ends with the last one. A window with unsaved work stays and shows nvim's prompt.
+    func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        if opts.testMode || controllers.isEmpty { return .terminateNow }
+        for c in controllers { c.requestClose() }
+        return .terminateCancel
+    }
+
+    // MARK: menu
+
+    private func buildMenu() -> NSMenu {
+        let main = NSMenu()
+        func menu(_ title: String) -> NSMenu {
+            let item = NSMenuItem()
+            let m = NSMenu(title: title)
+            item.submenu = m
+            main.addItem(item)
+            return m
+        }
+        @discardableResult
+        func add(_ m: NSMenu, _ title: String, _ sel: Selector?, _ key: String = "", _ mods: NSEvent.ModifierFlags = .command) -> NSMenuItem {
+            let i = m.addItem(withTitle: title, action: sel, keyEquivalent: key)
+            i.keyEquivalentModifierMask = mods
+            return i
+        }
+
+        let appM = menu("Keel")
+        add(appM, "About Keel", #selector(NSApplication.orderFrontStandardAboutPanel(_:)))
+        appM.addItem(.separator())
+        add(appM, "Hide Keel", #selector(NSApplication.hide(_:)), "h")
+        add(appM, "Hide Others", #selector(NSApplication.hideOtherApplications(_:)), "h", [.command, .option])
+        add(appM, "Show All", #selector(NSApplication.unhideAllApplications(_:)))
+        appM.addItem(.separator())
+        add(appM, "Quit Keel", #selector(NSApplication.terminate(_:)), "q")
+
+        let file = menu("File")
+        add(file, "Open Folder…", #selector(openFolderPanel(_:)), "o").target = self
+        add(file, "New Tab…", #selector(newTab(_:)), "t").target = self
+        file.addItem(.separator())
+        add(file, "Close", #selector(NSWindow.performClose(_:)), "w")
+
+        let edit = menu("Edit")
+        add(edit, "Copy", #selector(EditorView.copy(_:)), "c")
+        add(edit, "Paste", #selector(EditorView.paste(_:)), "v")
+        edit.addItem(.separator())
+        add(edit, "Emoji & Symbols", #selector(NSApplication.orderFrontCharacterPalette(_:)), " ", [.command, .control])
+
+        let view = menu("View")
+        add(view, "Bigger", #selector(EditorView.biggerFont(_:)), "+")
+        add(view, "Smaller", #selector(EditorView.smallerFont(_:)), "-")
+        add(view, "Actual Size", #selector(EditorView.actualFont(_:)), "0")
+        view.addItem(.separator())
+        add(view, "Enter Full Screen", #selector(NSWindow.toggleFullScreen(_:)), "f", [.command, .control])
+
+        let win = menu("Window")
+        add(win, "Minimize", #selector(NSWindow.performMiniaturize(_:)), "m")
+        add(win, "Zoom", #selector(NSWindow.performZoom(_:)))
+        NSApp.windowsMenu = win
+        return main
+    }
+
+    // MARK: test mode
+
+    private func after(_ s: Double, _ f: @escaping () -> Void) {
+        DispatchQueue.main.asyncAfter(deadline: .now() + s, execute: f)
+    }
+
+    private func runTest() {
+        let folder = opts.cwd ?? FileManager.default.currentDirectoryPath
+        let c = EditorController(folder: folder, files: [], opts: opts, app: self)
+        controllers.append(c)
+        if !opts.hidden {
+            if opts.noActivate {
+                c.window.orderFrontRegardless()
+            } else {
+                c.window.makeKeyAndOrderFront(nil)
+                NSApp.activate(ignoringOtherApps: true)
+            }
+            c.window.makeFirstResponder(c.view)
+        }
+        c.start()
+        for (t, path) in opts.snaps { after(t) { c.view.snapshot(to: path) } }
+        for (t, path) in opts.dumps { after(t) { c.view.dump(to: path) } }
+        for (t, path) in opts.opens { after(t) { c.view.edit(path) } }
+        for (t, text) in opts.types {
+            after(t) {
+                // Synthetic key presses, sent the way the window would send them.
+                for ch in text {
+                    let s = String(ch)
+                    if let e = NSEvent.keyEvent(
+                        with: .keyDown, location: .zero, modifierFlags: [], timestamp: 0, windowNumber: c.window.windowNumber,
+                        context: nil, characters: s, charactersIgnoringModifiers: s, isARepeat: false, keyCode: 0) {
+                        c.view.keyDown(with: e)
+                    }
+                }
+            }
+        }
+        for k in opts.keys { after(k.at) { [weak self] in self?.run(c, k.keys, rate: k.rate, count: k.count) } }
+        if let q = opts.quitAt {
+            after(q) { [weak self] in
+                c.view.nvim.notify("nvim_command", [.str("qa!")])
+                self?.after(1.5) { self?.finish() }
+            }
+        }
+    }
+
+    // KEYS is nvim key notation, or @wheeldown / @wheelup for a mouse wheel step.
+    private func send(_ c: EditorController, _ keys: String) {
+        if keys == "@wheeldown" { c.view.wheel("down") }
+        else if keys == "@wheelup" { c.view.wheel("up") }
+        else { c.view.nvim.input(keys) }
+    }
+
+    private func run(_ c: EditorController, _ keys: String, rate: Double, count: Int) {
+        if count <= 1 || rate <= 0 {
+            send(c, keys)
+            return
+        }
+        var left = count
+        let t = Timer(timeInterval: 1.0 / rate, repeats: true) { [weak self] tm in
+            self?.send(c, keys)
+            left -= 1
+            if left <= 0 { tm.invalidate() }
+        }
+        RunLoop.main.add(t, forMode: .common)
+        timers.append(t)
+    }
+
+    func finish() {
+        if done { return }
+        done = true
+        for c in controllers {
+            c.view.writeStats()
+            c.view.nvim.kill()
+        }
+        exit(0)
+    }
+}

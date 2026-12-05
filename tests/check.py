@@ -1,0 +1,163 @@
+#!/usr/bin/env python3
+"""check.py OUT GOLDEN : assertions over the dumps that tests/run.sh produced."""
+import json
+import os
+import sys
+
+out, golden = sys.argv[1], sys.argv[2]
+update = os.environ.get("UPDATE") == "1"
+fails = []
+ran = 0
+
+
+def check(name, ok, detail=""):
+    global ran
+    ran += 1
+    if not ok:
+        fails.append(f"{name} {detail}".strip())
+
+
+def dump(name):
+    try:
+        with open(f"{out}/{name}.json") as f:
+            return json.load(f)
+    except (OSError, ValueError) as e:
+        fails.append(f"{name}: no dump ({e})")
+        return None
+
+
+def text(d):
+    return "\n".join(line for g in d["grids"] for line in g["lines"])
+
+
+def stats(name):
+    try:
+        with open(f"{out}/{name}.stats") as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return {"frames": [], "flushes": []}
+
+
+def sha(name):
+    try:
+        with open(f"{out}/{name}.png.sha") as f:
+            return f.read().strip()
+    except OSError:
+        return None
+
+
+def pixels(name):
+    """The picture must match the stored hash. UPDATE=1 stores the new one."""
+    got = sha(name)
+    path = f"{golden}/{name}.sha"
+    if got is None:
+        fails.append(f"{name}: no snapshot")
+        return
+    if update:
+        with open(path, "w") as f:
+            f.write(got + "\n")
+        return
+    try:
+        with open(path) as f:
+            want = f.read().strip()
+    except OSError:
+        fails.append(f"{name}: no golden hash; run UPDATE=1 tests/run.sh and look at {out}/{name}.png")
+        return
+    check(f"{name}: pixels match golden", got == want, f"(see {out}/{name}.png)")
+
+
+d = dump("basic")
+if d:
+    check("basic: nvim reached VimEnter", d["ready"])
+    check("basic: guifont from the config", d["font"] == "JetBrainsMono Nerd Font" and d["size"] == 20, d["font"])
+    check("basic: cell", d["cell"] == [12, 26], str(d["cell"]))
+    check("basic: grid fills the window", d["grid"] == [81, 21], str(d["grid"]))
+    check("basic: defaults", d["scroll_ms"] == 200 and d["smooth"] and d["ligatures"])
+    check("basic: title is the folder name", d["title"] == "fixtures", d["title"])
+    check("basic: file is shown", "line 001  the quick brown fox" in text(d))
+    check("basic: vim.g.keel was set before the config ran", "keel=yes plain.txt" in text(d))
+    check("basic: colours come from the colorscheme", d["bg"] == 0x1C1C1C, hex(d["bg"]))
+    check("basic: idle, nothing ticking", not d["ticking"])
+    pixels("basic")
+
+n0 = dump("default")
+if n0:
+    check("default: nvim's own guifont list is honoured", n0["guifont"].startswith("SF Mono,Menlo") and n0["font"] == "Menlo",
+          f"{n0['guifont']} -> {n0['font']}")
+    check("default: a list without a size uses 20", n0["size"] == 20)
+
+f = dump("font")
+if f and d:
+    check("font: guifont picks the font", f["font"] == "Menlo", f["font"])
+    check("font: guifont picks the size", f["size"] == 14)
+    check("font: linespace is read", f["linespace"] == 3)
+    check("font: cell follows font and linespace", f["cell"] == [8.5, 19], str(f["cell"]))
+    check("font: smaller cells give a bigger grid", f["grid"][0] > d["grid"][0] and f["grid"][1] > d["grid"][1], str(f["grid"]))
+    check("font: text survived the resize", "line 001" in text(f))
+    pixels("font")
+
+t = dump("tune")
+if t:
+    check("tune: vim.g.keel_scroll_ms", t["scroll_ms"] == 80, str(t["scroll_ms"]))
+    check("tune: vim.g.keel_smooth", t["smooth"] is False)
+    check("tune: vim.g.keel_ligatures", t["ligatures"] is False)
+
+g = dump("glyphs")
+if g:
+    body = text(g)
+    check("glyphs: wide characters present", "漢字" in body and "한글" in body)
+    check("glyphs: emoji present", "😀" in body)
+    check("glyphs: box drawing present", "╭──╮" in body)
+    pixels("glyphs")
+    n = dump("nolig")
+    if n:
+        check("nolig: ligatures off changes the picture", sha("glyphs") != sha("nolig"))
+        check("nolig: same text", text(n) == body)
+        pixels("nolig")
+
+s = dump("scroll")
+if s:
+    st = stats("scroll")
+    frames = st["frames"]
+    tops = [g["lines"][0] for g in s["grids"] if g["kind"] == "window" and g["lines"] and g["lines"][0].startswith("line")]
+    check("scroll: 20 wheel steps moved 20 lines", bool(tops) and tops[0].startswith("line 021"), str(tops))
+    check("scroll: the spring animated", len(frames) >= 15, f"{len(frames)} frames")
+    check("scroll: the spring stopped", not s["ticking"])
+    if frames:
+        pos = [p for _, p in frames]
+        check("scroll: never moved backwards", all(b >= a - 0.01 for a, b in zip(pos, pos[1:])))
+        check("scroll: landed on the line", abs(pos[-1] - 20 * s["cell"][1]) < 0.5, str(pos[-1]))
+
+j = dump("jump")
+if j:
+    check("jump: G went to the end", "line 300" in text(j))
+    check("jump: a far jump does not animate", len(stats("jump")["frames"]) == 0, f"{len(stats('jump')['frames'])} frames")
+
+k = dump("fontkey")
+if k and d:
+    check("fontkey: a live guifont change applies", k["font"] == "Menlo" and k["size"] == 18, f"{k['font']} {k['size']}")
+    check("fontkey: the grid was resized", k["grid"] != d["grid"], str(k["grid"]))
+
+o = dump("open")
+if o:
+    check("open: the odd file name opened as a file", "odd-file-content" in text(o))
+    check("open: nothing in the name ran as a command", not os.path.exists(f"{out}/pwned") and not os.path.exists(os.path.join(os.path.dirname(golden), "fixtures", "pwned")))
+
+ty = dump("type")
+if ty:
+    check("type: key presses reach nvim through the text input path", "hello <b> ünï 漢" in text(ty), text(ty)[:200])
+    check("type: typing left nvim in insert mode", ty["mode"] == "insert", ty["mode"])
+
+try:
+    with open(f"{out}/crash.out") as fh:
+        crash = fh.read()
+except OSError:
+    crash = ""
+check("crash: a failing nvim exit is noticed", "nvim-exit status=1 signaled=false" in crash, crash[-200:])
+
+if fails:
+    print(f"snapshot tests FAILED ({len(fails)} of {ran})")
+    for x in fails:
+        print("  FAIL", x)
+    sys.exit(1)
+print(f"snapshot tests ok ({ran} checks){' - golden hashes updated' if update else ''}")

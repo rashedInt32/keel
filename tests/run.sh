@@ -1,0 +1,47 @@
+#!/bin/bash
+# tests/run.sh : build, self-test, then headless snapshot cases. No window ever shows.
+# UPDATE=1 tests/run.sh rewrites the golden pixel hashes in tests/golden.
+set -e
+T=$(cd "$(dirname "$0")" && pwd)
+ROOT=$(dirname "$T")
+OUT=${OUT:-/tmp/keel-tests}
+KEEL="$ROOT/build/Keel.app/Contents/MacOS/Keel"
+
+[ "$NOBUILD" = 1 ] || sh "$ROOT/build.sh" > /dev/null
+rm -rf "$OUT"
+mkdir -p "$OUT"
+"$KEEL" --selftest
+
+# An open event can carry any file name. This one tries to be a command.
+ODD="$OUT/a|b \"c\" \$(touch pwned) ;d.txt"
+rm -f "$T/fixtures/pwned"
+echo "odd-file-content" > "$ODD"
+
+run() { # NAME CASE then Keel flags; nvim gets the test config
+  local name=$1 kase=$2
+  shift 2
+  local args=() rest=()
+  local seen=0
+  for a in "$@"; do
+    if [ "$seen" = 1 ]; then rest+=("$a"); elif [ "$a" = -- ]; then seen=1; else args+=("$a"); fi
+  done
+  KEEL_CASE=$kase "$KEEL" --hidden --scale 2 --frame 1000,600,0,0 --cwd "$T/fixtures" \
+    --dump "1.2:$OUT/$name.json" --snap "1.2:$OUT/$name.png" --stats "$OUT/$name.stats" --quit-at 1.5 \
+    "${args[@]}" -- -u "$T/init.lua" -i NONE "${rest[@]}" > "$OUT/$name.out" 2>&1 &
+}
+
+run basic    ""      -- plain.txt
+run default  default -- plain.txt
+run font     font    -- plain.txt
+run tune     tune    -- plain.txt
+run glyphs   ""      -- glyphs.txt
+run nolig    nolig   -- glyphs.txt
+run scroll   ""      --keys '0.4:100:20:@wheeldown' -- plain.txt
+run jump     ""      --keys '0.4:1:1:G' -- plain.txt
+run fontkey  ""      --keys '0.4:1:1::set guifont=Menlo:h18<CR>' -- plain.txt
+run open     ""      --open "0.4:$ODD" -- plain.txt
+run type     ""      --type '0.4:ohello <b> ünï 漢' -- plain.txt
+run crash    ""      --keys '0.4:1:1::cq<CR>' -- plain.txt
+wait
+
+python3 -I "$T/check.py" "$OUT" "$T/golden"
