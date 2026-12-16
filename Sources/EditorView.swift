@@ -60,10 +60,13 @@ final class RowLayer {
 // virtual line index, so a scroll only shifts `content` and adds the new rows.
 final class GridView {
     let grid: Grid
-    let wrapper = mkLayer()  // position on screen, shadow for floats
+    let wrapper = mkLayer()  // position on screen
+    let plate = mkLayer()    // a shaped float: plain background behind the cut-away edge
+    let shade = mkLayer()    // a float's shadow, drawn over the plate and under the float
     let root = mkLayer()     // clips the grid
     let host = mkLayer()     // clips the scrolling rows
     let content = mkLayer()  // slides
+    let dim = mkLayer()      // fades an inactive split toward the background
     var rows: [Int: RowLayer] = [:]
     var fixed: [Int: RowLayer] = [:]
     var base = 0
@@ -72,12 +75,22 @@ final class GridView {
     var lCols = -1, lRows = -1, lTop = -1, lBottom = -1
     var top = 0
     var inner = 0
+    var isFloat = false
+    var dimTo: Float = 0
+    var clearRows = Set<Int>()  // rows drawn see-through (a blended float)
+    var translucent: Bool { !clearRows.isEmpty }
+    var shapeKey = ""
 
     init(grid: Grid) {
         self.grid = grid
         root.masksToBounds = true
         host.masksToBounds = true
-        wrapper.addSublayer(root)
+        dim.opacity = 0
+        plate.isHidden = true
+        plate.zPosition = -2
+        shade.zPosition = -1
+        dim.zPosition = 1
+        for l in [plate, shade, root, dim] { wrapper.addSublayer(l) }
         root.addSublayer(host)
         host.addSublayer(content)
     }
@@ -89,6 +102,7 @@ final class GridView {
         for r in fixed.values { r.layer.removeFromSuperlayer() }
         rows = [:]
         fixed = [:]
+        clearRows = []
         base = 0
         p = 0
         vel = 0
@@ -99,7 +113,7 @@ final class EditorView: NSView {
     let model = Model()
     let nvim = Nvim()
     let opts: Options
-    let scale: CGFloat
+    private(set) var scale: CGFloat
     var raster: Rasterizer
     var views: [Int: GridView] = [:]
     let cursor = mkLayer()
@@ -124,13 +138,13 @@ final class EditorView: NSView {
     private(set) var ligatures = true
     private(set) var scrollMs: Double = 200
     private(set) var smooth = true
+    private(set) var fade = true          // floats fade in and out, splits fade on focus
+    private(set) var dimAmount: Float = 0.25  // how far an inactive split fades
+    private var activeGrid = 0
     private var lastGuifont: String? = nil
     private var startGuifont: String? = nil
     private(set) var ready = false
     private var pendingFiles: [String] = []
-
-    // Told when the cell size changes, so the window can snap its resizing to cells.
-    var onCellSize: (() -> Void)?
 
     var marked = ""
     var curEvent: NSEvent?
@@ -239,16 +253,31 @@ final class EditorView: NSView {
         pendingFiles = []
     }
 
-    // vim.g.keel_scroll_ms, vim.g.keel_smooth, vim.g.keel_ligatures. Read at startup and
-    // again whenever the window gets focus, so a config edit applies without a restart.
+    // vim.g.keel_scroll_ms, keel_smooth, keel_ligatures, keel_fade and keel_dim. Read at
+    // startup and again whenever the window gets focus, so a config edit applies without
+    // a restart.
     func refreshTunables() {
         guard ready, nvim.isRunning else { return }
-        let lua = "return { scroll_ms = vim.g.keel_scroll_ms, smooth = vim.g.keel_smooth, ligatures = vim.g.keel_ligatures }"
+        let lua = "return { scroll_ms = vim.g.keel_scroll_ms, smooth = vim.g.keel_smooth, ligatures = vim.g.keel_ligatures, "
+            + "fade = vim.g.keel_fade, dim = vim.g.keel_dim }"
         nvim.request("nvim_exec_lua", [.str(lua), .array([])]) { [weak self] err, res in
             guard let self, case .null = err else { return }
             let d = res.dict
             self.scrollMs = self.opts.scrollMs ?? min(1000, max(20, d["scroll_ms"]?.num ?? 200))
             self.smooth = self.opts.smooth ?? (d["smooth"]?.bool ?? true)
+            self.fade = d["fade"]?.bool ?? true
+            // A number from 0 to 0.8, or false for none.
+            var dv = 0.25
+            if case .bool(let b)? = d["dim"] { dv = b ? 0.25 : 0 } else if let n = d["dim"]?.num { dv = n }
+            let amount = Float(min(0.8, max(0, dv)))
+            if amount != self.dimAmount {
+                self.dimAmount = amount
+                for gv in self.views.values { gv.dimTo = -1 }
+                CATransaction.begin()
+                CATransaction.setDisableActions(true)
+                self.updateDim()
+                CATransaction.commit()
+            }
             let lig = d["ligatures"]?.bool ?? true
             if lig != self.ligatures {
                 self.ligatures = lig
@@ -279,7 +308,16 @@ final class EditorView: NSView {
         }
         model.touchAll()
         resizeGrid()
-        onCellSize?()
+    }
+
+    // The window moved to a display with another pixel density. Everything is drawn again.
+    func setScale(_ s: CGFloat) {
+        guard s > 0, s != scale else { return }
+        scale = s
+        titleLayer.contentsScale = s
+        markedLayer.contentsScale = s
+        rebuildRaster()
+        flush()
     }
 
     func changeFontSize(_ delta: CGFloat) {
@@ -350,18 +388,104 @@ final class EditorView: NSView {
         let yTop = bounds.height - padTop - CGFloat(g.posRow) * raster.cellH
         gv.wrapper.frame = CGRect(x: x, y: yTop - H, width: W, height: H)
         gv.root.frame = CGRect(x: 0, y: 0, width: W, height: H)
+        gv.dim.frame = gv.root.frame
+        gv.dim.backgroundColor = raster.cg(model.defBg)
         gv.wrapper.zPosition = CGFloat(g.z)
         gv.wrapper.isHidden = g.hidden
-        gv.root.backgroundColor = raster.cg(model.defBg)
-        if g.kind == .float {
-            gv.wrapper.shadowColor = CGColor(gray: 0, alpha: 1)
-            gv.wrapper.shadowOpacity = 0.45
-            gv.wrapper.shadowRadius = 16
-            gv.wrapper.shadowOffset = CGSize(width: 0, height: -6)
-            gv.wrapper.shadowPath = CGPath(rect: CGRect(x: 0, y: 0, width: W, height: H), transform: nil)
-        } else {
-            gv.wrapper.shadowOpacity = 0
+        gv.isFloat = g.kind == .float
+        // A blended float shows what is under it, not the editor colour.
+        gv.root.backgroundColor = gv.isFloat && gv.translucent ? nil : raster.cg(model.defBg)
+        if gv.isFloat {
+            shapeFloat(gv, W, H)
+        } else if !gv.shapeKey.isEmpty {
+            gv.shapeKey = ""
+            gv.root.mask = nil
+            gv.plate.isHidden = true
+            gv.shade.shadowOpacity = 0
+            gv.shade.shadowPath = nil
         }
+    }
+
+    // The lines a float border is drawn with. Anything else on the border ring (a title,
+    // a footer, a scrollbar) keeps its whole cell.
+    private static let borderLines: Set<String> = ["─", "│", "╭", "╮", "╰", "╯", "┌", "┐", "└", "┘"]
+
+    // A float drawn with a box border takes the shape of that border. Corners nvim draws
+    // round are cut round, and the shadow follows the same shape. The half cells outside
+    // the line show the plain editor background, as in a terminal with a transparent
+    // border, so no sliver of the text underneath peeks out. A title on the border stays
+    // whole, like a tab on the edge.
+    private func shapeFloat(_ gv: GridView, _ W: CGFloat, _ H: CGFloat) {
+        let g = gv.grid, cw = raster.cellW, ch = raster.cellH, s = raster.scale
+        var radius: CGFloat = -1
+        var chips: [CGRect] = []
+        if g.rows >= 3 && g.cols >= 3 {
+            let last = g.cols - 1, bottom = g.rows - 1
+            let tl = g.cells[0][0].text, tr = g.cells[0][last].text
+            let bl = g.cells[bottom][0].text, br = g.cells[bottom][last].text
+            if tl == "╭" && tr == "╮" && bl == "╰" && br == "╯" { radius = cw / 2 }
+            else if tl == "┌" && tr == "┐" && bl == "└" && br == "┘" { radius = 0 }
+            if radius >= 0 {
+                func across(_ row: Int, _ y: CGFloat) {
+                    var c = 1
+                    while c < last {
+                        if EditorView.borderLines.contains(g.cells[row][c].text) { c += 1; continue }
+                        let c0 = c
+                        while c < last && !EditorView.borderLines.contains(g.cells[row][c].text) { c += 1 }
+                        chips.append(CGRect(x: CGFloat(c0) * cw, y: y, width: CGFloat(c - c0) * cw, height: ch))
+                    }
+                }
+                func down(_ col: Int, _ x: CGFloat) {
+                    var r = 1
+                    while r < bottom {
+                        if EditorView.borderLines.contains(g.cells[r][col].text) { r += 1; continue }
+                        let r0 = r
+                        while r < bottom && !EditorView.borderLines.contains(g.cells[r][col].text) { r += 1 }
+                        chips.append(CGRect(x: x, y: H - CGFloat(r) * ch, width: cw, height: CGFloat(r - r0) * ch))
+                    }
+                }
+                across(0, H - ch)
+                across(bottom, 0)
+                down(0, 0)
+                down(last, W - cw)
+            }
+        }
+        let key = "\(radius) \(W) \(H) \(s) \(chips)"
+        if key != gv.shapeKey {
+            gv.shapeKey = key
+            let full = CGRect(x: 0, y: 0, width: W, height: H)
+            if radius >= 0 {
+                // Where the sprite draws the lines: the middle of the edge cells.
+                let t = max(1 / s, (1.0 * s).rounded() / s)
+                let ox = ((cw - t) / 2 * s).rounded() / s, oy = ((ch - t) / 2 * s).rounded() / s
+                let panel = CGRect(x: ox, y: oy, width: W - cw + t, height: H - ch + t)
+                let r = min(radius > 0 ? radius + t / 2 : 0, panel.width / 2, panel.height / 2)
+                var shape = CGPath(roundedRect: panel, cornerWidth: r, cornerHeight: r, transform: nil)
+                for c in chips {
+                    let cr = min(4, c.width / 2, c.height / 2)
+                    shape = shape.union(CGPath(roundedRect: c, cornerWidth: cr, cornerHeight: cr, transform: nil))
+                }
+                let m = (gv.root.mask as? CAShapeLayer) ?? CAShapeLayer()
+                m.actions = noActions
+                m.frame = full
+                m.path = shape
+                gv.root.mask = m
+                gv.shade.shadowPath = shape
+            } else {
+                gv.root.mask = nil
+                gv.shade.shadowPath = CGPath(rect: full, transform: nil)
+            }
+            gv.plate.frame = full
+            gv.shade.frame = full
+        }
+        // A see-through float shows what is under it, so it gets no plate.
+        gv.plate.isHidden = radius < 0 || gv.translucent
+        gv.plate.backgroundColor = raster.cg(model.defBg)
+        gv.shade.shadowColor = CGColor(gray: 0, alpha: 1)
+        gv.shade.shadowRadius = 14
+        gv.shade.shadowOffset = CGSize(width: 0, height: -5)
+        // A shadow under a see-through float would darken what shows through it.
+        gv.shade.shadowOpacity = gv.translucent ? 0.12 : 0.36
     }
 
     private func applyOffset(_ gv: GridView) {
@@ -385,7 +509,7 @@ final class EditorView: NSView {
     private func sync(_ gv: GridView) {
         let g = gv.grid
         let r = raster
-        place(gv)
+        let isFloat = g.kind == .float
         let top = min(g.mTop, g.rows)
         let bottom = min(g.mBottom, g.rows - top)
         let inner = g.rows - top - bottom
@@ -423,8 +547,11 @@ final class EditorView: NSView {
         for row in 0..<g.rows {
             if !full && !g.dirtyRows.contains(row) { continue }
             let cells = g.cells[row]
-            let used = r.usedCols(cells)
-            let h = r.hash(cells, used)
+            // A float is drawn edge to edge: its own colour, or see-through where it blends.
+            let clear = isFloat && r.hasBlend(cells)
+            let used = isFloat ? cells.count : r.usedCols(cells)
+            let h = r.hash(cells, used, clear)
+            if clear { gv.clearRows.insert(row) } else { gv.clearRows.remove(row) }
             let isInner = row >= top && row < top + inner
             let rl: RowLayer
             var y: CGFloat
@@ -446,7 +573,8 @@ final class EditorView: NSView {
                 y = CGFloat(g.rows - 1 - row) * r.cellH
             }
             if !rl.valid || rl.hash != h {
-                rl.layer.contents = used > 0 ? r.image(cells, used) : nil
+                rl.layer.isOpaque = !clear
+                rl.layer.contents = used > 0 ? r.image(cells, used, translucent: clear) : nil
                 rl.layer.contentsScale = r.scale
                 rl.hash = h
                 rl.valid = true
@@ -458,6 +586,7 @@ final class EditorView: NSView {
         g.fullCheck = false
         gc(gv)
         applyOffset(gv)
+        place(gv)
     }
 
     private func updateCursor() {
@@ -550,6 +679,7 @@ final class EditorView: NSView {
             CATransaction.begin()
             CATransaction.setDisableActions(true)
             updateCursor()
+            updateDim()
             CATransaction.commit()
             return
         }
@@ -565,30 +695,106 @@ final class EditorView: NSView {
             window?.appearance = NSAppearance(named: lum < 0.5 ? .darkAqua : .aqua)
             layoutTitle()
         }
+        let animate = motion
         for gid in model.removed {
-            if let gv = views.removeValue(forKey: gid) { gv.wrapper.removeFromSuperlayer() }
+            if let gv = views.removeValue(forKey: gid) { retire(gv, animate) }
         }
         model.removed.removeAll()
         for gid in model.touched.sorted() {
             guard let g = model.grids[gid] else { continue }
             if g.kind == .none {
-                if let gv = views.removeValue(forKey: gid) { gv.wrapper.removeFromSuperlayer() }
+                if let gv = views.removeValue(forKey: gid) { retire(gv, animate) }
                 g.fullCheck = true
                 g.scrollDelta = 0
                 continue
             }
             let gv: GridView
-            if let e = views[gid] { gv = e } else {
+            var appears = false
+            if let e = views[gid] {
+                gv = e
+                appears = e.wrapper.isHidden && !g.hidden
+            } else {
                 gv = GridView(grid: g)
                 views[gid] = gv
                 layer?.addSublayer(gv.wrapper)
+                appears = !g.hidden
             }
             sync(gv)
+            if appears && gv.isFloat && animate { fadeIn(gv.wrapper) }
         }
         model.touched.removeAll()
         updateCursor()
+        updateDim()
         CATransaction.commit()
         if opts.stats != nil { flushes.append((s - t0, (CACurrentMediaTime() - s) * 1000, raster.count - c0)) }
+    }
+
+    // MARK: little motions
+
+    // Floats fading and splits dimming. Off with vim.g.keel_fade = false, and whenever
+    // macOS is set to reduce motion.
+    private var motion: Bool { fade && !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion }
+
+    // A float settles in: it fades up and drops the last few points into place.
+    private func fadeIn(_ l: CALayer) {
+        let o = CABasicAnimation(keyPath: "opacity")
+        o.fromValue = 0
+        o.toValue = 1
+        let y = CABasicAnimation(keyPath: "transform.translation.y")
+        y.fromValue = 4
+        y.toValue = 0
+        let g = CAAnimationGroup()
+        g.animations = [o, y]
+        g.duration = 0.12
+        g.timingFunction = CAMediaTimingFunction(name: .easeOut)
+        l.add(g, forKey: "appear")
+    }
+
+    // A closed float fades out instead of vanishing. It is no longer nvim's, so nothing
+    // draws into it while it goes.
+    private func retire(_ gv: GridView, _ animate: Bool) {
+        let w = gv.wrapper
+        guard animate, gv.isFloat, !w.isHidden else {
+            w.removeFromSuperlayer()
+            return
+        }
+        CATransaction.begin()
+        CATransaction.setCompletionBlock { w.removeFromSuperlayer() }
+        let a = CABasicAnimation(keyPath: "opacity")
+        a.fromValue = w.presentation()?.opacity ?? 1
+        a.toValue = 0
+        a.duration = 0.09
+        a.timingFunction = CAMediaTimingFunction(name: .easeIn)
+        w.add(a, forKey: "leave")
+        w.opacity = 0
+        CATransaction.commit()
+    }
+
+    // Like inactive panes in Rex: with more than one split, the ones without the cursor
+    // fade toward the background. Floats, the message area and grid 1 (tab line and
+    // separators) never fade. A float taking the cursor leaves the split under it as it is.
+    private func updateDim() {
+        if model.curGrid != 1, let g = model.grids[model.curGrid], g.kind == .window { activeGrid = model.curGrid }
+        var splits = 0
+        for gv in views.values where gv.grid.id != 1 && gv.grid.kind == .window && !gv.grid.hidden { splits += 1 }
+        let amount: Float = splits > 1 ? dimAmount : 0
+        var animate: Bool?
+        for gv in views.values {
+            let split = gv.grid.id != 1 && gv.grid.kind == .window
+            let to: Float = split && gv.grid.id != activeGrid ? amount : 0
+            if to == gv.dimTo { continue }
+            gv.dimTo = to
+            if animate == nil { animate = motion }
+            if animate == true {
+                let a = CABasicAnimation(keyPath: "opacity")
+                a.fromValue = gv.dim.presentation()?.opacity ?? gv.dim.opacity
+                a.toValue = to
+                a.duration = 0.18
+                a.timingFunction = CAMediaTimingFunction(name: .easeOut)
+                gv.dim.add(a, forKey: "dim")
+            }
+            gv.dim.opacity = to
+        }
     }
 
     // MARK: spring
@@ -825,15 +1031,19 @@ final class EditorView: NSView {
             case .float: kind = "float"
             case .message: kind = "message"
             }
+            let gv = views[id]
             grids.append([
                 "id": id, "kind": kind, "cols": g.cols, "rows": g.rows, "pos": [g.posRow, g.posCol], "hidden": g.hidden,
                 "lines": g.cells.map { $0.map { $0.text }.joined() },
+                "dim": Double(gv?.dimTo ?? 0), "shaped": gv?.root.mask != nil, "translucent": gv?.translucent ?? false,
+                "shadow": Double(gv?.shade.shadowOpacity ?? 0), "plate": !(gv?.plate.isHidden ?? true),
             ])
         }
         let d: [String: Any] = [
             "font": raster.fontFamily, "guifont": model.options["guifont"]?.str ?? "", "size": Double(font.size), "bold": font.bold, "italic": font.italic,
             "linespace": Double(linespace), "cell": [Double(raster.cellW), Double(raster.cellH)], "grid": [cols, rows],
             "scroll_ms": scrollMs, "smooth": smooth, "ligatures": ligatures, "title": title, "ready": ready,
+            "fade": fade, "dim": Double(dimAmount), "scale": Double(scale),
             "mode": model.modeName, "cursor": [model.curGrid, model.curRow, model.curCol],
             "bg": model.defBg, "fg": model.defFg, "ticking": ticking, "grids": grids,
             "events": model.counts ?? [:], "rows_drawn": raster.count,

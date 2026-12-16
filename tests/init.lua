@@ -26,6 +26,20 @@ elseif case == "tune" then
   vim.g.keel_ligatures = false
 elseif case == "nolig" then
   vim.g.keel_ligatures = false
+elseif case == "float" then
+  -- Two splits, a rounded float with a title, and a blended float with a plain border.
+  vim.api.nvim_create_autocmd("VimEnter", { once = true, callback = function()
+    vim.cmd("vsplit")
+    local a = vim.api.nvim_create_buf(false, true)
+    vim.api.nvim_buf_set_lines(a, 0, -1, false, { "a rounded float", "with a title" })
+    vim.api.nvim_open_win(a, false, { relative = "editor", row = 3, col = 10, width = 30, height = 4,
+      border = "rounded", title = " Files ", style = "minimal" })
+    local b = vim.api.nvim_create_buf(false, true)
+    vim.api.nvim_buf_set_lines(b, 0, -1, false, { "blended" })
+    local w = vim.api.nvim_open_win(b, false, { relative = "editor", row = 12, col = 44, width = 24, height = 3,
+      border = "single", style = "minimal" })
+    vim.wo[w].winblend = 40
+  end })
 end
 
 -- Copy and paste go through a fake clipboard, so a test never touches the real one.

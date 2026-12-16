@@ -102,6 +102,29 @@ if t:
     check("tune: vim.g.keel_smooth", t["smooth"] is False)
     check("tune: vim.g.keel_ligatures", t["ligatures"] is False)
 
+fl = dump("float")
+if fl:
+    floats = [g for g in fl["grids"] if g["kind"] == "float"]
+    rounded = [g for g in floats if g["lines"] and g["lines"][0].startswith("╭")]
+    single = [g for g in floats if g["lines"] and g["lines"][0].startswith("┌")]
+    check("float: both floats arrived", len(rounded) == 1 and len(single) == 1, str([g["lines"][:1] for g in floats]))
+    if rounded:
+        r = rounded[0]
+        check("float: a rounded border shapes the float", r["shaped"] and not r["translucent"], str(r))
+        check("float: the title sits on the border", " Files " in r["lines"][0], r["lines"][0])
+        check("float: a solid float casts a full shadow", abs(r["shadow"] - 0.36) < 0.01, str(r["shadow"]))
+        check("float: the cut-away edge shows plain background", r["plate"], str(r))
+    if single:
+        s1 = single[0]
+        check("float: winblend makes the float see-through", s1["translucent"], str(s1))
+        check("float: a see-through float casts a faint shadow", abs(s1["shadow"] - 0.12) < 0.01, str(s1["shadow"]))
+        check("float: a see-through float has no plate", not s1["plate"], str(s1))
+    splits = [g for g in fl["grids"] if g["kind"] == "window" and g["id"] != 1]
+    check("float: two splits", len(splits) == 2, str(len(splits)))
+    check("float: the split without the cursor fades", sorted(g["dim"] for g in splits) == [0, 0.25], str([g["dim"] for g in splits]))
+    check("float: defaults for the little motions", fl["fade"] is True and fl["dim"] == 0.25)
+    pixels("float")
+
 g = dump("glyphs")
 if g:
     body = text(g)

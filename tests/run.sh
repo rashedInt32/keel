@@ -34,6 +34,7 @@ run basic    ""      -- plain.txt
 run default  default -- plain.txt
 run font     font    -- plain.txt
 run tune     tune    -- plain.txt
+run float    float   -- plain.txt
 run glyphs   ""      -- glyphs.txt
 run nolig    nolig   -- glyphs.txt
 run scroll   ""      --keys '0.4:100:20:@wheeldown' -- plain.txt

@@ -111,10 +111,23 @@ final class Rasterizer {
         return n
     }
 
-    func hash(_ row: [Cell], _ used: Int) -> Int {
+    // winblend and pumblend arrive as `blend` on a float's highlights.
+    func blend(_ id: Int) -> Int { id == 0 ? 0 : (model.hls[id]?.blend ?? 0) }
+
+    func hasBlend(_ row: [Cell]) -> Bool {
+        var last = -1
+        for c in row where c.hl != last {
+            last = c.hl
+            if blend(c.hl) > 0 { return true }
+        }
+        return false
+    }
+
+    func hash(_ row: [Cell], _ used: Int, _ translucent: Bool = false) -> Int {
         var h = Hasher()
         h.combine(model.epoch)
         h.combine(used)
+        h.combine(translucent)
         for i in 0..<used {
             h.combine(row[i].text)
             h.combine(row[i].hl)
@@ -122,12 +135,13 @@ final class Rasterizer {
         return h.finalize()
     }
 
-    private func context(cols: Int) -> CGContext? {
+    private func context(cols: Int, alpha: Bool = false) -> CGContext? {
         let wpx = Int((CGFloat(cols) * cellW * scale).rounded())
         let hpx = Int((cellH * scale).rounded())
         guard wpx > 0, hpx > 0, let ctx = CGContext(
             data: nil, width: wpx, height: hpx, bitsPerComponent: 8, bytesPerRow: 0, space: cs,
-            bitmapInfo: CGImageAlphaInfo.noneSkipFirst.rawValue | CGBitmapInfo.byteOrder32Little.rawValue
+            bitmapInfo: (alpha ? CGImageAlphaInfo.premultipliedFirst : CGImageAlphaInfo.noneSkipFirst).rawValue
+                | CGBitmapInfo.byteOrder32Little.rawValue
         ) else { return nil }
         ctx.scaleBy(x: scale, y: scale)
         ctx.setShouldSmoothFonts(false)
@@ -135,17 +149,22 @@ final class Rasterizer {
         return ctx
     }
 
-    func image(_ row: [Cell], _ used: Int) -> CGImage? {
-        guard let ctx = context(cols: used) else { return nil }
+    // `translucent`: a blended float row. Each background lets `blend` percent through;
+    // the text stays solid, as in nvim's own compositor.
+    func image(_ row: [Cell], _ used: Int, translucent: Bool = false) -> CGImage? {
+        guard let ctx = context(cols: used, alpha: translucent) else { return nil }
         count += 1
-        ctx.setFillColor(cg(model.defBg))
-        ctx.fill(CGRect(x: 0, y: 0, width: CGFloat(used) * cellW, height: cellH))
+        if !translucent {
+            ctx.setFillColor(cg(model.defBg))
+            ctx.fill(CGRect(x: 0, y: 0, width: CGFloat(used) * cellW, height: cellH))
+        }
         var c = 0
         while c < used {
             let hl = row[c].hl
             var e = c + 1
             while e < used && row[e].hl == hl { e += 1 }
-            drawRun(ctx, row, c, e, paint(hl), originCol: 0)
+            let a = translucent ? CGFloat(100 - blend(hl)) / 100 : 1
+            drawRun(ctx, row, c, e, paint(hl), originCol: 0, forceBg: translucent, bgAlpha: a)
             c = e
         }
         return ctx.makeImage()
@@ -167,11 +186,13 @@ final class Rasterizer {
         return ctx.makeImage()
     }
 
-    private func drawRun(_ ctx: CGContext, _ row: [Cell], _ c: Int, _ e: Int, _ p: Paint, originCol: Int, forceBg: Bool = false) {
+    private func drawRun(
+        _ ctx: CGContext, _ row: [Cell], _ c: Int, _ e: Int, _ p: Paint, originCol: Int, forceBg: Bool = false, bgAlpha: CGFloat = 1
+    ) {
         let x0 = CGFloat(c - originCol) * cellW
         let w = CGFloat(e - c) * cellW
         if forceBg || p.bg != model.defBg {
-            ctx.setFillColor(cg(p.bg))
+            ctx.setFillColor(bgAlpha < 1 ? (cg(p.bg).copy(alpha: bgAlpha) ?? cg(p.bg)) : cg(p.bg))
             ctx.fill(CGRect(x: x0, y: 0, width: w, height: cellH))
         }
 
@@ -308,7 +329,8 @@ final class Rasterizer {
             ctx.setLineWidth(t)
             ctx.move(to: CGPoint(x: mx, y: fromY))
             ctx.addLine(to: CGPoint(x: mx, y: my + sy * r))
-            ctx.addQuadCurve(to: CGPoint(x: mx + dirX * r, y: my), control: CGPoint(x: mx, y: my))
+            // A true quarter circle of radius r, so a rounded float can be cut to match it.
+            ctx.addArc(tangent1End: CGPoint(x: mx, y: my), tangent2End: CGPoint(x: mx + dirX * r, y: my), radius: r)
             ctx.addLine(to: CGPoint(x: dirX > 0 ? x + W : x, y: my))
             ctx.strokePath()
         }

@@ -37,7 +37,7 @@ for i, w in enumerate(app['windows']):
     marks = [m for m in ('alpha-file-content', 'beta-file-content') if m in body]
     print(f"{label}: win{i} folder={w['folder']} title={d['title']} tabs={w['tabs']} ready={d['ready']} font={d['font']} {d['size']} "
           f"linespace={d['linespace']} cell={d['cell']} grid={d['grid']} topInset={w['topInset']} titleCenter={w['titleCenter']} "
-          f"increments={w['increments']} bg={hex(d['bg'])} shows={marks}")
+          f"scale={w['scale']} bg={hex(d['bg'])} shows={marks}")
 PY
 }
 

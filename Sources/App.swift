@@ -6,7 +6,7 @@ final class EditorController: NSObject, NSWindowDelegate {
     let window: NSWindow
     private(set) var view: EditorView
     private let opts: Options
-    private let scale: CGFloat
+    private var scale: CGFloat
     private weak var app: AppDelegate?
     private var initialFiles: [String]
     private var kvo: NSKeyValueObservation?
@@ -44,13 +44,9 @@ final class EditorController: NSObject, NSWindowDelegate {
         updateInsets()
     }
 
+    // The window resizes smoothly, by the point, the way Rex does. The grid keeps its top
+    // left corner; whatever is left over beside a whole cell is padding.
     private func wire() {
-        view.onCellSize = { [weak self] in
-            guard let self else { return }
-            // Resizing snaps to whole cells, so the bottom gap never changes.
-            self.window.contentResizeIncrements = NSSize(width: self.view.raster.cellW, height: self.view.raster.cellH)
-        }
-        view.onCellSize?()
         view.nvim.onExit = { [weak self] status, signaled in self?.nvimExited(status, signaled) }
     }
 
@@ -203,6 +199,13 @@ final class EditorController: NSObject, NSWindowDelegate {
     }
 
     func windowDidChangeOcclusionState(_ n: Notification) { updateInsets() }
+
+    // Dragged to a display with another pixel density: draw everything again for it.
+    func windowDidChangeBackingProperties(_ n: Notification) {
+        guard opts.scale == nil else { return }
+        scale = window.backingScaleFactor
+        view.setScale(scale)
+    }
     func windowDidResize(_ n: Notification) { updateInsets() }
 
     func windowDidBecomeKey(_ n: Notification) {
@@ -264,7 +267,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 "folder": c.folder, "key": c.window.isKeyWindow, "visible": c.window.isVisible,
                 "tabs": c.window.tabbedWindows?.count ?? 1, "frame": NSStringFromRect(c.window.frame),
                 "topInset": Double(c.view.topInset), "titleCenter": Double(c.view.titleCenter), "nvim": Int(c.view.nvim.pid),
-                "increments": NSStringFromSize(c.window.contentResizeIncrements),
+                "scale": Double(c.view.scale),
             ])
         }
         let top: [String: Any] = [

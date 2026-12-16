@@ -10,6 +10,7 @@ struct HL: Equatable {
     var underline = false
     var undercurl = false
     var strike = false
+    var blend = 0  // 0 to 100: how much of a float's background lets through
 }
 
 struct Cell {
@@ -256,6 +257,7 @@ final class Model {
                 || (d["underdotted"]?.bool ?? false) || (d["underdashed"]?.bool ?? false)
             h.undercurl = d["undercurl"]?.bool ?? false
             h.strike = d["strikethrough"]?.bool ?? false
+            h.blend = min(100, max(0, d["blend"]?.int ?? 0))
             if let old = hls[id], old != h {
                 // A rendered row may use this id. Force every row to be checked again.
                 epoch += 1
