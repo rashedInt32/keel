@@ -132,6 +132,21 @@ enum Memory {
         return out
     }
 
+    // The list as stored, for showing only: absolute, sane strings, no disk access.
+    // Anything opened from it goes through folder() first.
+    static func storedRecents() -> [String] {
+        var raw = Array((d.array(forKey: recentKey) ?? []).prefix(maxRecent * 2))
+        if let l = d.string(forKey: legacyKey) { raw.append(l) }
+        var out: [String] = []
+        for v in raw {
+            guard let s = v as? String, s.hasPrefix("/"), s.utf8.count < 4096,
+                  !s.unicodeScalars.contains(where: { $0.value < 0x20 || $0.value == 0x7f }), !out.contains(s) else { continue }
+            out.append(s)
+            if out.count == maxRecent { break }
+        }
+        return out
+    }
+
     static func noteRecent(_ p: String) {
         var r = ((d.array(forKey: recentKey) as? [String]) ?? []).filter { $0 != p }
         r.insert(p, at: 0)

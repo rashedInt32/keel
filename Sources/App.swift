@@ -349,7 +349,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     func applicationOpenUntitledFile(_ sender: NSApplication) -> Bool {
         if opts.testMode { return true }
         // A Dock click with every window minimised lands here too. Just bring one back.
-        if let c = controllers.first(where: { $0.folder == Memory.recents().first }) ?? controllers.last {
+        let last = Memory.storedRecents().first
+        if let c = controllers.first(where: { $0.folder == last }) ?? controllers.last {
             c.focus()
             return true
         }
@@ -442,9 +443,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     // Recent folders for File > Open Recent and the Dock menu: the folder name, with
-    // where it lives when two share a name, and the Finder icon.
+    // where it lives when two share a name. Built without touching the disk, so a folder
+    // on a share that has gone away cannot hang the menu; a click checks it.
     private func recentItems() -> [NSMenuItem] {
-        let paths = Memory.recents()
+        let paths = Memory.storedRecents()
+        let folderIcon = NSImage(named: NSImage.folderName)
+        folderIcon?.size = NSSize(width: 16, height: 16)
         let names = paths.map { ($0 as NSString).lastPathComponent }
         return paths.enumerated().map { i, p in
             var title = names[i]
@@ -455,9 +459,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             item.target = self
             item.representedObject = p
             item.toolTip = (p as NSString).abbreviatingWithTildeInPath
-            let icon = NSWorkspace.shared.icon(forFile: p)
-            icon.size = NSSize(width: 16, height: 16)
-            item.image = icon
+            item.image = folderIcon
             return item
         }
     }

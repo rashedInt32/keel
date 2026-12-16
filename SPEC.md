@@ -171,6 +171,8 @@ Trust boundaries and what guards them:
   Another process can write the defaults file. Every folder is validated again when
   read, the lists are capped at 10 and 32, and colours are clamped. The self-test
   feeds the store hostile values in a scratch suite.
+- Menus show stored recent folders without touching the disk, so a folder on a share
+  that has gone away cannot hang them. A click checks the folder first.
 - **Drag and drop** comes from any app. Only file URLs pass, at most 32, each through
   `validateOpenURL`, the same as an open event.
 - **nvim's RPC stream.** Grid sizes are capped. Out-of-range rows and regions are
