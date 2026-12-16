@@ -563,8 +563,10 @@ final class EditorView: NSView {
         gv.shade.shadowColor = CGColor(gray: 0, alpha: 1)
         gv.shade.shadowRadius = 14
         gv.shade.shadowOffset = CGSize(width: 0, height: -5)
-        // A shadow under a see-through float would darken what shows through it.
-        gv.shade.shadowOpacity = gv.translucent ? 0.12 : 0.36
+        // A shadow under a see-through float would darken what shows through it. A float
+        // under three columns wide is a scrollbar or a gutter beside another float, and
+        // its own shadow would only smudge that one.
+        gv.shade.shadowOpacity = g.cols < 3 ? 0 : gv.translucent ? 0.12 : 0.36
     }
 
     private func applyOffset(_ gv: GridView) {
