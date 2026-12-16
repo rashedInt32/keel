@@ -49,6 +49,16 @@ extension MP {
     }
 }
 
+// Everything place() sets on a grid's layers. The same key means nothing to set.
+struct PlaceKey: Equatable {
+    var frame: CGRect
+    var z: Int
+    var hidden: Bool
+    var float: Bool
+    var clear: Bool
+    var bg: Int
+}
+
 final class RowLayer {
     let layer = mkLayer()
     var hash = 0
@@ -80,6 +90,7 @@ final class GridView {
     var clearRows = Set<Int>()  // rows drawn see-through (a blended float)
     var translucent: Bool { !clearRows.isEmpty }
     var shapeKey = ""
+    var placed: PlaceKey?
 
     init(grid: Grid) {
         self.grid = grid
@@ -449,18 +460,24 @@ final class EditorView: NSView {
         let W = CGFloat(g.cols) * raster.cellW, H = CGFloat(g.rows) * raster.cellH
         let x = padX + CGFloat(g.posCol) * raster.cellW
         let yTop = bounds.height - padTop - CGFloat(g.posRow) * raster.cellH
-        gv.wrapper.frame = CGRect(x: x, y: yTop - H, width: W, height: H)
+        gv.isFloat = g.kind == .float
+        if gv.isFloat { shapeFloat(gv, W, H) }
+        // This runs on every flush. Setting a layer property, even to the value it has,
+        // can cost the compositor a pass, so an unchanged place sets nothing.
+        let key = PlaceKey(
+            frame: CGRect(x: x, y: yTop - H, width: W, height: H), z: g.z, hidden: g.hidden, float: gv.isFloat,
+            clear: gv.translucent, bg: model.defBg)
+        if key == gv.placed { return }
+        gv.placed = key
+        gv.wrapper.frame = key.frame
         gv.root.frame = CGRect(x: 0, y: 0, width: W, height: H)
         gv.dim.frame = gv.root.frame
         gv.dim.backgroundColor = raster.cg(model.defBg)
         gv.wrapper.zPosition = CGFloat(g.z)
         gv.wrapper.isHidden = g.hidden
-        gv.isFloat = g.kind == .float
         // A blended float shows what is under it, not the editor colour.
         gv.root.backgroundColor = gv.isFloat && gv.translucent ? nil : raster.cg(model.defBg)
-        if gv.isFloat {
-            shapeFloat(gv, W, H)
-        } else if !gv.shapeKey.isEmpty {
+        if !gv.isFloat && !gv.shapeKey.isEmpty {
             gv.shapeKey = ""
             gv.root.mask = nil
             gv.plate.isHidden = true
@@ -513,34 +530,33 @@ final class EditorView: NSView {
                 down(last, W - cw)
             }
         }
-        let key = "\(radius) \(W) \(H) \(s) \(chips)"
-        if key != gv.shapeKey {
-            gv.shapeKey = key
-            let full = CGRect(x: 0, y: 0, width: W, height: H)
-            if radius >= 0 {
-                // Where the sprite draws the lines: the middle of the edge cells.
-                let t = max(1 / s, (1.0 * s).rounded() / s)
-                let ox = ((cw - t) / 2 * s).rounded() / s, oy = ((ch - t) / 2 * s).rounded() / s
-                let panel = CGRect(x: ox, y: oy, width: W - cw + t, height: H - ch + t)
-                let r = min(radius > 0 ? radius + t / 2 : 0, panel.width / 2, panel.height / 2)
-                var shape = CGPath(roundedRect: panel, cornerWidth: r, cornerHeight: r, transform: nil)
-                for c in chips {
-                    let cr = min(4, c.width / 2, c.height / 2)
-                    shape = shape.union(CGPath(roundedRect: c, cornerWidth: cr, cornerHeight: cr, transform: nil))
-                }
-                let m = (gv.root.mask as? CAShapeLayer) ?? CAShapeLayer()
-                m.actions = noActions
-                m.frame = full
-                m.path = shape
-                gv.root.mask = m
-                gv.shade.shadowPath = shape
-            } else {
-                gv.root.mask = nil
-                gv.shade.shadowPath = CGPath(rect: full, transform: nil)
+        let key = "\(radius) \(W) \(H) \(s) \(chips) \(gv.translucent) \(model.defBg)"
+        if key == gv.shapeKey { return }
+        gv.shapeKey = key
+        let full = CGRect(x: 0, y: 0, width: W, height: H)
+        if radius >= 0 {
+            // Where the sprite draws the lines: the middle of the edge cells.
+            let t = max(1 / s, (1.0 * s).rounded() / s)
+            let ox = ((cw - t) / 2 * s).rounded() / s, oy = ((ch - t) / 2 * s).rounded() / s
+            let panel = CGRect(x: ox, y: oy, width: W - cw + t, height: H - ch + t)
+            let r = min(radius > 0 ? radius + t / 2 : 0, panel.width / 2, panel.height / 2)
+            var shape = CGPath(roundedRect: panel, cornerWidth: r, cornerHeight: r, transform: nil)
+            for c in chips {
+                let cr = min(4, c.width / 2, c.height / 2)
+                shape = shape.union(CGPath(roundedRect: c, cornerWidth: cr, cornerHeight: cr, transform: nil))
             }
-            gv.plate.frame = full
-            gv.shade.frame = full
+            let m = (gv.root.mask as? CAShapeLayer) ?? CAShapeLayer()
+            m.actions = noActions
+            m.frame = full
+            m.path = shape
+            gv.root.mask = m
+            gv.shade.shadowPath = shape
+        } else {
+            gv.root.mask = nil
+            gv.shade.shadowPath = CGPath(rect: full, transform: nil)
         }
+        gv.plate.frame = full
+        gv.shade.frame = full
         // A see-through float shows what is under it, so it gets no plate.
         gv.plate.isHidden = radius < 0 || gv.translucent
         gv.plate.backgroundColor = raster.cg(model.defBg)
