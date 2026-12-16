@@ -142,6 +142,7 @@ final class EditorView: NSView {
     private var wheelAccum: CGFloat = 0
     private var lastBg = -1
     private var lastDrag: (Int, Int, Int)? = nil
+    private var lastCursorKey = ""
     private let t0 = CACurrentMediaTime()
     private var frames: [(Double, Double)] = []
     private var flushes: [(Double, Double, Int)] = []
@@ -270,6 +271,7 @@ final class EditorView: NSView {
 
     private func rebuildRaster() {
         raster = Rasterizer(model: model, spec: font, linespace: linespace, ligatures: ligatures, scale: scale)
+        lastCursorKey = ""
         for gv in views.values {
             gv.dropRows()
             gv.lCols = -1
@@ -461,10 +463,11 @@ final class EditorView: NSView {
         let row = model.curRow, col = model.curCol
         guard !model.busy, let g = model.grids[model.curGrid], let gv = views[model.curGrid],
               row >= 0, col >= 0, row < g.rows, col < g.cols else {
-            cursor.isHidden = true
+            if !cursor.isHidden { cursor.isHidden = true }
+            lastCursorKey = ""
             return
         }
-        cursor.isHidden = false
+        if cursor.isHidden { cursor.isHidden = false }
         let mode: [String: MP] = model.modeIdx >= 0 && model.modeIdx < model.modes.count ? model.modes[model.modeIdx] : [:]
         let shape = mode["cursor_shape"]?.str ?? "block"
         var pct = CGFloat(mode["cell_percentage"]?.int ?? 100) / 100
@@ -482,6 +485,16 @@ final class EditorView: NSView {
         let x = CGFloat(col) * raster.cellW
         let wide = col + 1 < g.cols && g.cells[row][col + 1].text.isEmpty
         let cw = raster.cellW * (wide ? 2 : 1)
+        // nvim redraws now and then with nothing changed. An unchanged cursor must cost
+        // nothing: no new image, no layer change, so nothing for the compositor to do.
+        let cell = g.cells[row][col]
+        let key = "\(model.curGrid) \(isInner) \(x) \(y) \(shape) \(pct) \(cfg) \(cbg) \(wide) \(cell.hl) \(model.epoch) \(raster.cellW) \(raster.cellH) \(cell.text)"
+        if key == lastCursorKey && cursor.superlayer === parent {
+            let o = gv.wrapper.frame.origin
+            cursorRect = CGRect(x: o.x + x, y: o.y + CGFloat(g.rows - 1 - row) * raster.cellH, width: cw, height: raster.cellH)
+            return
+        }
+        lastCursorKey = key
         if cursor.superlayer !== parent { parent.addSublayer(cursor) }
         switch shape {
         case "vertical":
@@ -531,6 +544,14 @@ final class EditorView: NSView {
             applyOptions()
         }
         let c0 = raster.count
+        if model.touched.isEmpty && model.removed.isEmpty && model.defBg == lastBg {
+            // nvim flushed with no grid change (a cursor move, or nothing at all).
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            updateCursor()
+            CATransaction.commit()
+            return
+        }
         CATransaction.begin()
         CATransaction.setDisableActions(true)
         if model.defBg != lastBg {
@@ -583,6 +604,8 @@ final class EditorView: NSView {
         } else {
             if link == nil {
                 let l = displayLink(target: self, selector: #selector(onLink(_:)))
+                // 60 fps cap, also on a 120 Hz display.
+                l.preferredFrameRateRange = CAFrameRateRange(minimum: 30, maximum: 60, preferred: 60)
                 l.add(to: .main, forMode: .common)
                 link = l
             }
