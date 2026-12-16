@@ -43,6 +43,7 @@ run fontkey  ""      --keys '0.4:1:1::set guifont=Menlo:h18<CR>' -- plain.txt
 run open     ""      --open "0.4:$ODD" -- plain.txt
 run type     ""      --type '0.4:ohello <b> ünï 漢' -- plain.txt
 # Select mode: Cmd+C must copy, not type over the selection.
+run copyv    copy    --keys '0.4:1:1:gg0vllll' --action 0.6:copy --keys '0.9:1:1:<Esc>ggO<C-r>+<Esc>' -- plain.txt
 run copy     copy    --keys '0.4:1:1:gg0vllll<C-g>' --action 0.6:copy --keys '0.9:1:1:<Esc>ggO<C-r>+<Esc>' -- plain.txt
 # The close button's dot, and File > Save through the default <D-s> mapping.
 cp "$T/fixtures/plain.txt" "$OUT/save.txt"

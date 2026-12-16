@@ -293,6 +293,9 @@ final class EditorView: NSView {
           if vim.fn.exists("##" .. e) == 1 then events[#events + 1] = e end
         end
         vim.api.nvim_create_autocmd(events, { group = group, callback = report })
+        -- Cmd+C: copy the selection, decided here so it keeps its place among the keys.
+        vim.keymap.set("x", "<Plug>(keel-copy)", '"+y')
+        vim.keymap.set("s", "<Plug>(keel-copy)", '<C-g>"+y')
         vim.api.nvim_create_autocmd("VimEnter", { group = group, once = true, callback = function()
           report()
           for _, mode in ipairs({ "n", "i", "x", "s" }) do
@@ -987,17 +990,10 @@ final class EditorView: NSView {
 
     @objc func copy(_ sender: Any?) {
         // Only a selection has something to copy. Elsewhere `"+y` would wait for a motion.
-        // The redraw mode name is "visual" in Select mode too, where the keys would be typed
-        // over the selection. nvim_get_mode tells them apart; Select switches to Visual first.
-        guard model.modeName.hasPrefix("visual") else { return }
-        nvim.request("nvim_get_mode", []) { [weak self] err, res in
-            guard let self, case .null = err, let m = res.dict["mode"]?.str, let c = m.unicodeScalars.first else { return }
-            switch c {
-            case "v", "V", "\u{16}": self.nvim.input("\"+y")
-            case "s", "S", "\u{13}": self.nvim.input("<C-g>\"+y")
-            default: break
-            }
-        }
+        // The redraw mode name says "visual" in Select mode too, where the keys would be
+        // typed over the selection. So nvim decides: <Plug>(keel-copy) is "+y in Visual
+        // mode and <C-g>"+y in Select mode (see windowLua), and it travels in key order.
+        if model.modeName.hasPrefix("visual") { nvim.input("<Plug>(keel-copy)") }
     }
 
     @objc func paste(_ sender: Any?) {

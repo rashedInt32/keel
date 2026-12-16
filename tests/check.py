@@ -171,6 +171,11 @@ if ty:
     check("type: key presses reach nvim through the text input path", "hello <b> ünï 漢" in text(ty), text(ty)[:200])
     check("type: typing left nvim in insert mode", ty["mode"] == "insert", ty["mode"])
 
+cv = dump("copyv")
+if cv:
+    lines = [l for g in cv["grids"] if g["kind"] == "window" for l in g["lines"]]
+    check("copyv: Visual mode copies the selection", any(l.rstrip() == "line" for l in lines), str(lines[:2]))
+
 cp = dump("copy")
 if cp:
     lines = [l for g in cp["grids"] if g["kind"] == "window" for l in g["lines"]]
