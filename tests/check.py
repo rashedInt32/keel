@@ -125,6 +125,13 @@ if fl:
     check("float: defaults for the little motions", fl["fade"] is True and fl["dim"] == 0.25)
     pixels("float")
 
+pm = dump("pum")
+if pm:
+    menus = [g for g in pm["grids"] if g["kind"] == "float" and not g["hidden"]]
+    check("pum: the completion menu is a float", len(menus) >= 1, str([g["kind"] for g in pm["grids"]]))
+    check("pum: pumblend makes the menu see-through", any(g["translucent"] for g in menus), str([(g["lines"][:1], g["translucent"]) for g in menus]))
+    pixels("pum")
+
 g = dump("glyphs")
 if g:
     body = text(g)

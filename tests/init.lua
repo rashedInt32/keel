@@ -26,6 +26,8 @@ elseif case == "tune" then
   vim.g.keel_ligatures = false
 elseif case == "nolig" then
   vim.g.keel_ligatures = false
+elseif case == "pum" then
+  vim.o.pumblend = 30
 elseif case == "float" then
   -- Two splits, a rounded float with a title, and a blended float with a plain border.
   vim.api.nvim_create_autocmd("VimEnter", { once = true, callback = function()
