@@ -21,8 +21,8 @@ fi
 here=$(pwd -P)
 if [ -d "$target" ]; then
   # Absolute, so a name that starts with a dash is never read as an option.
-  dir=$(cd -- "$target" && pwd -P) || exit 1
+  dir=$(CDPATH= cd -- "$target" && pwd -P) || exit 1
   exec open -a "$APP" "$dir"
 fi
-dir=$(cd -- "$(dirname -- "$target")" && pwd -P) || exit 1
+dir=$(CDPATH= cd -- "$(dirname -- "$target")" && pwd -P) || exit 1
 exec open -a "$APP" "$here" "$dir/$(basename -- "$target")"

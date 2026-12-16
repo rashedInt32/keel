@@ -28,10 +28,23 @@ swiftc -O -swift-version 5 -o "$APP/Contents/MacOS/Keel" Sources/*.swift \
   -framework AppKit -framework QuartzCore -framework CoreText -framework ImageIO -framework CryptoKit
 cp assets/Info.plist "$APP/Contents/Info.plist"
 [ -f assets/AppIcon.icns ] && cp assets/AppIcon.icns "$APP/Contents/Resources/AppIcon.icns"
-# Ad-hoc signature. SIGN_ID names a real identity if you want macOS to remember
-# folder permissions across rebuilds.
-codesign --force --sign "${SIGN_ID:--}" "$APP" 2>/dev/null
-echo "built $APP"
+# Signing decides whether macOS remembers folder permissions. An ad-hoc signature is a
+# hash of the binary, so every rebuild is a new app and the Documents prompt comes back.
+# A real identity makes it "this bundle id from this certificate", which survives
+# rebuilds. The first code-signing identity in the keychain is used when there is one.
+# SIGN_ID picks another; SIGN_ID=- forces ad-hoc.
+if [ -z "$SIGN_ID" ]; then
+  SIGN_ID=$(security find-identity -v -p codesigning 2>/dev/null | awk 'NR==1 && $2 ~ /^[0-9A-F]+$/ {print $2}')
+fi
+if [ -n "$SIGN_ID" ] && [ "$SIGN_ID" != - ] && codesign --force --sign "$SIGN_ID" "$APP" 2>/dev/null; then
+  echo "built $APP (signed, stable identity)"
+else
+  if [ -n "$SIGN_ID" ] && [ "$SIGN_ID" != - ]; then
+    echo "signing with $SIGN_ID failed; falling back to an ad-hoc signature" >&2
+  fi
+  codesign --force --sign - "$APP"
+  echo "built $APP (ad-hoc signature)"
+fi
 
 if [ "$1" = install ]; then
   DEST="$HOME/Applications/Keel.app"

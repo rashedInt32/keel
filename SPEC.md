@@ -30,6 +30,10 @@ for two weeks.
 - Launched with nothing to open (Dock, hotkey), it reopens the last folder.
 - Keel restores no session. The nvim config does that.
 - Each folder remembers its window size and position.
+- The first launch may ask for access to the Documents folder. Shell startup files and
+  local plugin folders often live there, and macOS holds the process until the answer.
+  Say Allow once. `build.sh` signs with a keychain identity when one exists, so the
+  answer survives rebuilds. With an ad-hoc signature the question returns after every build.
 - If nvim dies, the window stays and says so, with the exit code and nvim's last
   error output. It offers Reopen.
 
@@ -87,14 +91,24 @@ and window frames.
 
 A milestone fails if one of these breaks. Measure with `tools/baseline.sh`.
 
-| What | Limit | Measured 2026-12-05 (spike, one run) |
-| --- | --- | --- |
-| Idle app CPU, focused or not | 0.0%, no running timers | 0.0% |
-| Scroll at 30 lines/s, app CPU | at most 20% | 12 to 14% |
-| Scroll at 30 lines/s, total cost against nvim in Rex | at most 1.0x | 0.79x |
-| Memory per window | at most 200 MB | 122 MB |
+| What | Limit | Spike | Keel, 2026-12-05 |
+| --- | --- | --- | --- |
+| Idle app CPU, focused or not | 0.0%, no running timers | 0.0% | 0.0% |
+| Scroll at 30 lines/s, app CPU | at most 20% | 12 to 14% | 15.4% |
+| Scroll at 30 lines/s, total cost against nvim in Rex | at most 1.0x | 0.79x | about 0.83x |
+| Memory per window | at most 200 MB | 122 MB | 147 MB |
 
 Each number came from one run. Rerun three times before treating them as frozen.
+
+What the Keel column leaves open:
+
+- The Rex side of the ratio is the earlier figure of 115.0%. Rex was not measured again
+  on the same day as Keel. Measure both in one sitting before trusting the ratio.
+- Idle was measured with a plain config (`tools/idle-own.sh`). Keel draws only what nvim
+  sends. A plugin that repaints on a timer costs CPU in nvim and in Keel. The statusline
+  spinner shown while a Claude session works redraws about 9 times a second: nvim 7 to 9%,
+  Keel 3.6 to 3.9%. That cost belongs to the plugin, and it stops when the spinner stops.
+- Idle with the full config and no spinner running is not measured yet.
 
 ## Design
 
@@ -116,8 +130,8 @@ Trust boundaries and what guards them:
   At most 32 paths per event.
 - **Shell environment.** A Dock launch has no PATH. Keel runs the login shell once
   with a fixed command and reads `env -0` between two marks. The result stays in
-  memory. It is never logged and never written to disk. Three second timeout, then
-  a fallback PATH.
+  memory. It is never logged and never written to disk. Ten second limit, then the
+  shell is killed and a fallback PATH is used.
 - **Stored state** is the last folder and window frames. The last folder is
   validated again when read.
 - **nvim's RPC stream.** Grid sizes are capped. Out-of-range rows and regions are
@@ -127,8 +141,8 @@ Trust boundaries and what guards them:
 ## Not in v1
 
 No inline images. No remote or ssh nvim. No Lua API beyond `vim.g.keel` and the
-three tunables. No session restore. No `$EDITOR` mode. No auto-update. No signing
-or notarisation; local build only. No other platforms. No horizontal trackpad
+three tunables. No session restore. No `$EDITOR` mode. No auto-update. No
+notarisation; local build only. No other platforms. No horizontal trackpad
 scroll. A window dragged to a display with a different pixel scale keeps its old
 scale until reopened.
 

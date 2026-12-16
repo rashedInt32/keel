@@ -1,15 +1,16 @@
 #!/bin/bash
-# baseline.sh [CASES] : the same scripted scroll in Rex, the spike and Neovide.
-# CASES defaults to "rex gui neovide". Each case gets an idle sample and a scroll sample.
-# The Rex case opens a tab in the current Rex window; it closes when nvim quits.
+# baseline.sh [CASES] : the same scripted scroll in Rex and in Keel, for the SPEC limits.
+# CASES defaults to "gui". Each case gets an idle sample and a scroll sample.
+# The rex case needs REXS and REXB: a session and block the Rex APP created.
 # Keep hands off the machine while this runs. DELAY (seconds) holds the start back.
+# Results: /tmp/nvgui/base/results.txt
 P=$(cd "$(dirname "$0")/.." && pwd)
 B=/tmp/nvgui/base
-CASES=${1:-"rex gui neovide"}
+CASES=${1:-"gui"}
+KEEL="$P/build/Keel.app/Contents/MacOS/Keel"
 DRV="$P/tools/drive.lua"
 CWD=$HOME/.config/rex
-FILE=$CWD/init.lua  # absolute: Neovide may start nvim in another folder
-NEOVIDE=/Applications/Neovide.app/Contents/MacOS/neovide
+FILE=$CWD/init.lua
 mkdir -p $B
 rm -f $B/*.idle $B/*.go $B/*.done
 R=$B/results.txt
@@ -72,22 +73,21 @@ for c in $CASES; do
   gui)
     W=$((COLS * 12 + 24))
     H=$((LINES * 28 + 44))
-    NVBASE=gui "$P/nvgui" ${HIDDEN:+--hidden} --no-activate --frame $W,$H,1400,60 --cwd "$CWD" --stats $B/gui.json \
+    # Test mode keeps the title bar at 28 pt, so 34 pt sit above the grid and 10 below.
+    NVBASE=gui "$KEEL" ${HIDDEN:+--hidden} --no-activate --frame $W,$H,1400,60 --cwd "$CWD" --stats $B/gui.json \
       -- -R -c "luafile $DRV" $FILE > $B/gui.info 2>&1 &
-    (sleep 80; pkill -f "$P/nvgui") &  # hard stop, in case the driver never quits
+    GUIPID=$!
+    (sleep 80; kill $GUIPID 2>/dev/null) &  # hard stop, in case the driver never quits
     waitfor $B/gui.idle && read -r NV PP C L < $B/gui.idle
+    # Memory is read six seconds into the scroll, while every row cache is in use.
+    rm -f $B/gui.rss
+    (waitfor $B/gui.go && sleep 6 && echo "gui rss MB mid-scroll: $(ps -o rss= -p $GUIPID | awk '{printf "%.0f", $1/1024}')" > $B/gui.rss) &
     phases gui app=$PP
-    ;;
-  neovide)
-    (cd "$CWD" && NVBASE=neovide "$NEOVIDE" --no-fork --grid ${COLS}x${LINES} -- -R -c "luafile $DRV" $FILE > $B/neovide.info 2>&1 &)
-    (sleep 80; pkill -x neovide) &  # hard stop: Neovide froze once in testing
-    waitfor $B/neovide.idle
-    phases neovide app=$(pgrep -x neovide | head -1)
+    [ -f $B/gui.rss ] && cat $B/gui.rss >> $R
     ;;
   esac
   sleep 4
-  [ $c = neovide ] && pkill -x neovide
-  [ $c = gui ] && pkill -f "$P/nvgui"
+  [ $c = gui ] && kill $GUIPID 2>/dev/null
 done
 echo "floor2: $(python3 -I "$P/tools/sampler.py" 7.5 ws=$WS)" >> $R
 echo done >> $R
