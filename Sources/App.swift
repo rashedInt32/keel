@@ -202,7 +202,11 @@ final class EditorController: NSObject, NSWindowDelegate {
         app?.remove(self)
     }
 
+    func windowDidChangeOcclusionState(_ n: Notification) { updateInsets() }
+    func windowDidResize(_ n: Notification) { updateInsets() }
+
     func windowDidBecomeKey(_ n: Notification) {
+        updateInsets()
         window.makeFirstResponder(view)
         view.refreshTunables()
         app?.active(self)
