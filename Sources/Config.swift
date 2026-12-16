@@ -108,6 +108,9 @@ final class ShellEnv {
     private var env: [String: String]?
     private var waiters: [([String: String]) -> Void] = []
     private var started = false
+    // How long the probe took and whether it worked. Timing only; never the contents.
+    private(set) var probeMs = -1.0
+    private(set) var probeOK = false
 
     static let beginMark = "__KEEL_ENV_BEGIN__"
     static let endMark = "__KEEL_ENV_END__"
@@ -122,8 +125,13 @@ final class ShellEnv {
         if started { return }
         started = true
         DispatchQueue.global(qos: .userInitiated).async {
-            let e = ShellEnv.clean(ShellEnv.probe() ?? ShellEnv.fallback())
+            let t = CFAbsoluteTimeGetCurrent()
+            let probed = ShellEnv.probe()
+            let ms = (CFAbsoluteTimeGetCurrent() - t) * 1000
+            let e = ShellEnv.clean(probed ?? ShellEnv.fallback())
             DispatchQueue.main.async {
+                self.probeMs = ms
+                self.probeOK = probed != nil
                 self.env = e
                 let w = self.waiters
                 self.waiters = []
@@ -148,7 +156,10 @@ final class ShellEnv {
         return shell
     }
 
-    static func probe(timeout: Double = 3) -> [String: String]? {
+    // Normally this takes a fraction of a second. The long limit is for the first launch:
+    // if a shell startup file lives in Documents, macOS asks for folder access and holds
+    // the shell until the answer. nvim would be held by the same question anyway.
+    static func probe(timeout: Double = 10) -> [String: String]? {
         let p = Process()
         p.executableURL = URL(fileURLWithPath: loginShell())
         // A fixed command. Nothing from outside is spliced into it.
@@ -170,7 +181,9 @@ final class ShellEnv {
             done.signal()
         }
         if done.wait(timeout: .now() + timeout) == .timedOut {
-            p.terminate()
+            // An interactive shell ignores a polite terminate. It has to be killed, or it
+            // stays behind for good.
+            kill(p.processIdentifier, SIGKILL)
             return nil
         }
         lock.lock()
