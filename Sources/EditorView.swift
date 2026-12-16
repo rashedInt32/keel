@@ -825,6 +825,7 @@ final class EditorView: NSView {
             "scroll_ms": scrollMs, "smooth": smooth, "ligatures": ligatures, "title": title, "ready": ready,
             "mode": model.modeName, "cursor": [model.curGrid, model.curRow, model.curCol],
             "bg": model.defBg, "fg": model.defFg, "ticking": ticking, "grids": grids,
+            "events": model.counts ?? [:], "rows_drawn": raster.count,
         ]
         if let data = try? JSONSerialization.data(withJSONObject: d, options: [.sortedKeys]) {
             try? data.write(to: URL(fileURLWithPath: path))

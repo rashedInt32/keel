@@ -78,6 +78,8 @@ final class Model {
     var options: [String: MP] = [:]
     var optionsDirty = false
     var onFlush: (() -> Void)?
+    // Debug only: how many of each redraw event arrived. Nil unless switched on.
+    var counts: [String: Int]? = nil
 
     private func grid(_ id: Int) -> Grid {
         if let g = grids[id] { return g }
@@ -103,6 +105,7 @@ final class Model {
     }
 
     func apply(_ name: String, _ args: [MP]) {
+        if counts != nil { counts![name, default: 0] += 1 }
         switch name {
         case "grid_line":
             guard args.count >= 4, let gid = args[0].int, let row = args[1].int, var col = args[2].int,

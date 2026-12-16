@@ -26,6 +26,10 @@ var argv = Array(CommandLine.arguments.dropFirst())
 // Held keys must repeat (hjkl). The accent popup would swallow them.
 UserDefaults.standard.register(defaults: ["ApplePressAndHoldEnabled": false])
 
+// The debug hooks listen for these two. Until they do, a stray one must not end the app.
+signal(SIGUSR1, SIG_IGN)
+signal(SIGUSR2, SIG_IGN)
+
 if argv.first == "--selftest" { exit(selfTest() ? 0 : 1) }
 
 opts.testMode = !argv.isEmpty

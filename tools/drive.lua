@@ -1,5 +1,5 @@
--- drive.lua : scripted load for baselines. It runs inside nvim, so Rex, the spike and
--- Neovide all get the same input. Timeline: settle, idle window, wheel scroll, quit.
+-- drive.lua : scripted load for baselines. It runs inside nvim, so Rex and Keel get
+-- the same input. Timeline: settle, idle window, wheel scroll, quit.
 -- Markers land in /tmp/nvgui/base/NAME.{idle,go,done}. NAME and FAST come from the environment.
 local name = os.getenv("NVBASE") or "x"
 local fast = os.getenv("NVFAST") == "1"
@@ -14,10 +14,6 @@ local function mark(tag, text)
     f:write(text or "")
     f:close()
   end
-end
-
-if vim.g.neovide then
-  vim.o.guifont = "JetBrainsMono Nerd Font:h20"
 end
 
 vim.defer_fn(function()

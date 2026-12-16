@@ -219,11 +219,65 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var timers: [Timer] = []
     private var done = false
     private let lastFolderKey = "lastFolder"
+    // KEEL_DEBUG=DIR at launch: SIGUSR1 writes every window's state and picture into DIR,
+    // SIGUSR2 asks the app to quit the way Cmd+Q does, and windows open without taking
+    // focus. For checking a real launch by script.
+    private let debugDir: String? = {
+        guard let d = ProcessInfo.processInfo.environment["KEEL_DEBUG"], d.hasPrefix("/") else { return nil }
+        return d
+    }()
+    private var debugSignal: DispatchSourceSignal?
+    private var quitSignal: DispatchSourceSignal?
+    private let launchedAt = CFAbsoluteTimeGetCurrent()
 
     init(opts: Options) { self.opts = opts }
 
     func applicationWillFinishLaunching(_ n: Notification) {
-        if !opts.testMode { NSApp.mainMenu = buildMenu() }
+        if opts.testMode { return }
+        NSApp.mainMenu = buildMenu()
+        if let dir = debugDir {
+            signal(SIGUSR1, SIG_IGN)
+            let s = DispatchSource.makeSignalSource(signal: SIGUSR1, queue: .main)
+            s.setEventHandler { [weak self] in self?.debugDump(dir) }
+            s.resume()
+            debugSignal = s
+            signal(SIGUSR2, SIG_IGN)
+            let q = DispatchSource.makeSignalSource(signal: SIGUSR2, queue: .main)
+            // Not straight from this block: terminate waits for the quit answer in a nested
+            // run loop, and nothing else on the main queue could run until the block returned.
+            // Cmd+Q arrives as an event, outside the queue, and this mirrors that.
+            q.setEventHandler { RunLoop.main.perform(inModes: [.common]) { NSApp.terminate(nil) } }
+            q.resume()
+            quitSignal = q
+        }
+    }
+
+    private func debugDump(_ dir: String) {
+        try? FileManager.default.createDirectory(
+            atPath: dir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+        var wins: [[String: Any]] = []
+        for (i, c) in controllers.enumerated() {
+            c.view.dump(to: "\(dir)/win-\(i).json")
+            // Pictures cost real CPU. Only when asked: touch DIR/want-png.
+            if FileManager.default.fileExists(atPath: dir + "/want-png") { c.view.snapshot(to: "\(dir)/win-\(i).png") }
+            wins.append([
+                "folder": c.folder, "key": c.window.isKeyWindow, "visible": c.window.isVisible,
+                "tabs": c.window.tabbedWindows?.count ?? 1, "frame": NSStringFromRect(c.window.frame),
+                "topInset": Double(c.view.topInset), "titleCenter": Double(c.view.titleCenter), "nvim": Int(c.view.nvim.pid),
+                "increments": NSStringFromSize(c.window.contentResizeIncrements),
+            ])
+        }
+        let top: [String: Any] = [
+            "windows": wins, "env_probe_ms": ShellEnv.shared.probeMs, "env_probe_ok": ShellEnv.shared.probeOK,
+            "uptime_s": CFAbsoluteTimeGetCurrent() - launchedAt,
+        ]
+        if let data = try? JSONSerialization.data(withJSONObject: top, options: [.sortedKeys, .prettyPrinted]) {
+            try? data.write(to: URL(fileURLWithPath: dir + "/app.json"))
+        }
+    }
+
+    private func activate() {
+        if debugDir == nil { NSApp.activate(ignoringOtherApps: true) }
     }
 
     func applicationDidFinishLaunching(_ n: Notification) {
@@ -283,15 +337,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         if let c = controllers.first(where: { $0.folder == folder }) {
             c.focus()
             for f in files { c.view.edit(f) }
-            NSApp.activate(ignoringOtherApps: true)
+            activate()
             return
         }
         let host = NSApp.keyWindow.flatMap { w in controllers.first { $0.window === w } } ?? controllers.last
         let c = EditorController(folder: folder, files: files, opts: opts, app: self)
+        if debugDir != nil { c.view.model.counts = [:] }
         controllers.append(c)
         if asTab, let host { host.window.addTabbedWindow(c.window, ordered: .above) }
         c.focus()
-        NSApp.activate(ignoringOtherApps: true)
+        activate()
         c.start()
     }
 
@@ -435,6 +490,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private func runTest() {
         let folder = opts.cwd ?? FileManager.default.currentDirectoryPath
         let c = EditorController(folder: folder, files: [], opts: opts, app: self)
+        if !opts.dumps.isEmpty { c.view.model.counts = [:] }
         controllers.append(c)
         if !opts.hidden {
             if opts.noActivate {
