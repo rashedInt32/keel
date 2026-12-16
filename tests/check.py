@@ -195,6 +195,30 @@ except (OSError, ValueError):
     settled = -1
 check("quiet: an idle nvim stays idle", 0 <= settled < 20, f"SafeState fired {settled} times in half a second")
 
+def hangs(name, d):
+    """The grid hangs from the bottom edge, and every grid sits on its own cells."""
+    W, H, top = d["view"]
+    cw, ch = d["cell"]
+    g1 = next(g for g in d["grids"] if g["id"] == 1)
+    x, y, w, h = g1["frame"]
+    check(f"{name}: the statusline sits 5 pt above the bottom edge", y == 5, str(g1["frame"]))
+    room = H - (y + h) - top - 6
+    check(f"{name}: the first row clears the title bar, and no row more would fit", 0 <= room < ch, f"{room} {d['view']}")
+    off = [g["id"] for g in d["grids"] if g["kind"] in ("window", "float") and not g["hidden"] and g["frame"]
+           and (abs(g["frame"][0] - (x + g["pos"][1] * cw)) > 0.01
+                or abs(g["frame"][1] + g["frame"][3] - (y + h - g["pos"][0] * ch)) > 0.01)]
+    check(f"{name}: every grid sits on its cells", not off, str(off))
+
+
+for n in ("basic", "float", "pum"):
+    if (dn := dump(n)) is not None:
+        hangs(n, dn)
+gr = dump("grow")
+if gr is not None and fl is not None:
+    check("grow: the window gained rows", gr["grid"][1] > fl["grid"][1], f"{fl['grid']} {gr['grid']}")
+    check("grow: both floats still there", sum(g["kind"] == "float" and not g["hidden"] for g in gr["grids"]) == 2)
+    hangs("grow", gr)
+
 rs = dump("rescale")
 if rs and d:
     check("rescale: a display change redraws at the new density", rs["scale"] == 1 and rs["rows_drawn"] > 0, str(rs["scale"]))

@@ -133,14 +133,19 @@ final class EditorView: NSView {
     var cols = 0
     var rows = 0
     let padX: CGFloat = 12
-    let padBottom: CGFloat = 10
+    // The grid hangs from the bottom edge, so the statusline always sits this far above
+    // it. The part of a row that does not fit goes to the top, under the title bar.
+    let padBottom: CGFloat = 5
 
     // `titleCenter`: how far below the top edge the window buttons are centred.
     // `topInset`: everything the window puts above the content (title bar, plus the tab
     // bar when it shows). The window controller keeps both current.
     var titleCenter: CGFloat = 14 { didSet { if titleCenter != oldValue { layoutTitle() } } }
     var topInset: CGFloat = 28 { didSet { if topInset != oldValue { relayout() } } }
-    var padTop: CGFloat { topInset + 6 }
+    var padTop: CGFloat { topInset + 6 }  // the least room above the first row
+    // Rows nvim has drawn. Until the first resize arrives, the rows asked for.
+    private var drawnRows: Int { (model.grids[1]?.rows).flatMap { $0 > 0 ? $0 : nil } ?? rows }
+    private var placedRows = -1
     var title = "" { didSet { layoutTitle() } }
 
     // A folder or file dropped on the window. Files open here; folders go to the app.
@@ -462,7 +467,7 @@ final class EditorView: NSView {
         let g = gv.grid
         let W = CGFloat(g.cols) * raster.cellW, H = CGFloat(g.rows) * raster.cellH
         let x = padX + CGFloat(g.posCol) * raster.cellW
-        let yTop = bounds.height - padTop - CGFloat(g.posRow) * raster.cellH
+        let yTop = padBottom + CGFloat(drawnRows - g.posRow) * raster.cellH
         gv.isFloat = g.kind == .float
         if gv.isFloat { shapeFloat(gv, W, H) }
         // This runs on every flush. Setting a layer property, even to the value it has,
@@ -810,6 +815,11 @@ final class EditorView: NSView {
             if appears && gv.isFloat && animate { fadeIn(gv.wrapper) }
         }
         model.touched.removeAll()
+        // A row more or less moves the top of every grid, including the ones nvim left alone.
+        if drawnRows != placedRows {
+            placedRows = drawnRows
+            for gv in views.values { place(gv) }
+        }
         updateCursor()
         updateDim()
         CATransaction.commit()
@@ -1146,6 +1156,7 @@ final class EditorView: NSView {
                 "lines": g.cells.map { $0.map { $0.text }.joined() },
                 "dim": Double(gv?.dimTo ?? 0), "shaped": gv?.root.mask != nil, "translucent": gv?.translucent ?? false,
                 "shadow": Double(gv?.shade.shadowOpacity ?? 0), "plate": !(gv?.plate.isHidden ?? true),
+                "frame": gv.map { f in [f.wrapper.frame.minX, f.wrapper.frame.minY, f.wrapper.frame.width, f.wrapper.frame.height].map { Double($0) } } ?? [],
             ])
         }
         let d: [String: Any] = [
@@ -1156,6 +1167,7 @@ final class EditorView: NSView {
             "mode": model.modeName, "cursor": [model.curGrid, model.curRow, model.curCol],
             "bg": model.defBg, "fg": model.defFg, "ticking": ticking, "grids": grids,
             "events": model.counts ?? [:], "rows_drawn": raster.count,
+            "view": [Double(bounds.width), Double(bounds.height), Double(topInset)],
         ]
         if let data = try? JSONSerialization.data(withJSONObject: d, options: [.sortedKeys]) {
             try? data.write(to: URL(fileURLWithPath: path))

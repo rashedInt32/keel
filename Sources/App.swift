@@ -662,6 +662,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 case "paste": c.view.paste(nil)
                 case "save": c.view.saveBuffer(nil)
                 case "scale1": c.view.setScale(1)  // as if dragged to a non-Retina display
+                case "grow":  // 41 pt taller: rows and a part of one, as a drag leaves it
+                    if let v = c.window.contentView { c.window.setContentSize(NSSize(width: v.frame.width, height: v.frame.height + 41)) }
                 default: FileHandle.standardError.write("unknown action \(name)\n".data(using: .utf8)!)
                 }
             }

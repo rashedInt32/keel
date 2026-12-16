@@ -54,6 +54,8 @@ run save     ""      --keys '0.4:1:1:x' --action 0.7:save -- "$OUT/save.txt"
 # Keel's own nvim hooks must leave an idle nvim idle: count SafeState for half a second.
 run quiet    ""      --keys '0.5:1:1::lua vim.g.ss = 0; vim.api.nvim_create_autocmd("SafeState", { callback = function() vim.g.ss = vim.g.ss + 1 end })<CR>' --keys "1.0:1:1::lua vim.fn.writefile({ tostring(vim.g.ss) }, '$OUT/quiet.txt')<CR>" -- plain.txt
 run rescale  ""      --action 0.6:scale1 -- plain.txt
+# A window 41 pt taller, not a whole number of rows: the statusline stays on the bottom edge, floats follow.
+run grow     float   --action 0.6:grow -- plain.txt
 run crash    ""      --keys '0.4:1:1::cq<CR>' -- plain.txt
 wait
 

@@ -17,7 +17,7 @@ import AppKit
 //   --dump SEC:PATH    write the editor state as JSON at SEC
 //   --open SEC:PATH    open PATH at SEC, the way an open event would
 //   --type SEC:TEXT    press TEXT key by key at SEC, through the real keyDown path
-//   --action SEC:NAME  run an action at SEC: copy, paste, save, or scale1 (a display change)
+//   --action SEC:NAME  run an action at SEC: copy, paste, save, scale1 (a display change), or grow
 //   --keys AT:RATE:COUNT:KEYS   send KEYS COUNT times at RATE Hz, starting at AT seconds
 //   --stats PATH       write frame and flush timings as JSON on exit
 //   --quit-at SEC

@@ -36,7 +36,9 @@ for two weeks.
 - The close button shows the unsaved dot while any buffer in the window has changes
   not yet written.
 - Each folder remembers its window size and position.
-- The window resizes by the point, not by the cell. The grid keeps its top left corner.
+- The window resizes by the point, not by the cell. The grid hangs from the bottom edge:
+  the statusline stays 5 pt above it at any size. The part of a row that does not fit
+  goes to the top, under the title bar.
 - The first launch may ask for access to the Documents folder. Shell startup files and
   local plugin folders often live there, and macOS holds the process until the answer.
   Say Allow once. `build.sh` signs with a keychain identity when one exists, so the
