@@ -183,6 +183,13 @@ except (OSError, ValueError):
     settled = -1
 check("quiet: an idle nvim stays idle", 0 <= settled < 20, f"SafeState fired {settled} times in half a second")
 
+rs = dump("rescale")
+if rs and d:
+    check("rescale: a display change redraws at the new density", rs["scale"] == 1 and rs["rows_drawn"] > 0, str(rs["scale"]))
+    check("rescale: same cells, same grid", rs["cell"] == d["cell"] and rs["grid"] == d["grid"], f"{rs['cell']} {rs['grid']}")
+    check("rescale: text still shown", "line 001" in text(rs))
+    pixels("rescale")
+
 ed = dump("edited")
 if ed:
     check("edited: a change shows the unsaved dot", ed["edited"] is True)

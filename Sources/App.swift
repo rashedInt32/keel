@@ -650,6 +650,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 case "copy": c.view.copy(nil)
                 case "paste": c.view.paste(nil)
                 case "save": c.view.saveBuffer(nil)
+                case "scale1": c.view.setScale(1)  // as if dragged to a non-Retina display
                 default: FileHandle.standardError.write("unknown action \(name)\n".data(using: .utf8)!)
                 }
             }

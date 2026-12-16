@@ -700,13 +700,15 @@ final class EditorView: NSView {
         // nothing: no new image, no layer change, so nothing for the compositor to do.
         let cell = g.cells[row][col]
         let key = "\(model.curGrid) \(isInner) \(x) \(y) \(shape) \(pct) \(cfg) \(cbg) \(wide) \(cell.hl) \(model.epoch) \(raster.cellW) \(raster.cellH) \(cell.text)"
-        if key == lastCursorKey && cursor.superlayer === parent {
+        // Rows added after the cursor would cover it where only the layer order counts
+        // (snapshots); on screen its zPosition already keeps it on top.
+        if parent.sublayers?.last !== cursor { parent.addSublayer(cursor) }
+        if key == lastCursorKey {
             let o = gv.wrapper.frame.origin
             cursorRect = CGRect(x: o.x + x, y: o.y + CGFloat(g.rows - 1 - row) * raster.cellH, width: cw, height: raster.cellH)
             return
         }
         lastCursorKey = key
-        if cursor.superlayer !== parent { parent.addSublayer(cursor) }
         switch shape {
         case "vertical":
             cursor.contents = nil
