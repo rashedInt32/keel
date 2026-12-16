@@ -111,7 +111,8 @@ final class Model {
             for c in cells {
                 guard let ca = c.arr, let text = ca.first?.str else { continue }
                 if ca.count > 1, let h = ca[1].int { hl = h }
-                var rep = ca.count > 2 ? (ca[2].int ?? 1) : 1
+                // A repeat count never needs to exceed the row.
+                var rep = min(g.cols, ca.count > 2 ? (ca[2].int ?? 1) : 1)
                 let cell = Cell(text: text, hl: hl)
                 while rep > 0 {
                     if col >= 0 && col < g.cols { g.cells[row][col] = cell }
@@ -125,7 +126,8 @@ final class Model {
         case "grid_scroll":
             guard args.count >= 6, let gid = args[0].int, let top = args[1].int, let bot = args[2].int,
                   let left = args[3].int, let right = args[4].int, let n = args[5].int, let g = grids[gid] else { return }
-            guard top >= 0, bot <= g.rows, left >= 0, right <= g.cols, top <= bot, left <= right else { return }
+            guard top >= 0, bot <= g.rows, left >= 0, right <= g.cols, top <= bot, left <= right,
+                  n >= -g.rows, n <= g.rows else { return }
             func copy(_ from: Int, _ to: Int) {
                 if left == 0 && right == g.cols { g.cells[to] = g.cells[from] }
                 else { for c in left..<right { g.cells[to][c] = g.cells[from][c] } }

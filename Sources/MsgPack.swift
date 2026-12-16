@@ -15,7 +15,7 @@ enum MP {
     var int: Int? {
         switch self {
         case .int(let v): return Int(v)
-        case .double(let d): return Int(d)
+        case .double(let d): return Int(exactly: d.rounded(.towardZero))  // nil for NaN, infinity, out of range
         case .bool(let b): return b ? 1 : 0
         case .ext(_, let bytes):
             // nvim handles (window, buffer, tabpage) are an ext wrapping a msgpack int.
