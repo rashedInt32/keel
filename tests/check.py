@@ -178,6 +178,20 @@ if cp:
     check("copy: Select mode copies the selection", any(l.rstrip() == "line" for l in lines), str(lines[-6:]))
 
 try:
+    settled = int(open(f"{out}/quiet.txt").read().strip())
+except (OSError, ValueError):
+    settled = -1
+check("quiet: an idle nvim stays idle", 0 <= settled < 20, f"SafeState fired {settled} times in half a second")
+
+ed = dump("edited")
+if ed:
+    check("edited: a change shows the unsaved dot", ed["edited"] is True)
+sv = dump("save")
+if sv:
+    check("save: File > Save writes the buffer", open(f"{out}/save.txt").readline().startswith("ine 001"))
+    check("save: the dot goes once saved", sv["edited"] is False)
+
+try:
     with open(f"{out}/crash.out") as fh:
         crash = fh.read()
 except OSError:

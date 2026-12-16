@@ -146,6 +146,28 @@ func selfTest() -> Bool {
     check("terminal variables are dropped", cleaned == ["PATH": "/a", "HOME": "/h"])
     check("nvim is found on PATH", ShellEnv.findNvim(["PATH": "/nowhere"]) != nil)
 
+    // What Keel remembers is read back as untrusted: another process can write it.
+    let suite = "io.github.rashedint32.keel.selftest"
+    let scratch = UserDefaults(suiteName: suite)!
+    scratch.removePersistentDomain(forName: suite)
+    let real = Memory.d
+    Memory.d = scratch
+    scratch.set(["relative/path", "/dev/null", "/usr/bin/../bin", odd, tmp, 42, "/usr/bin"], forKey: "recentFolders")
+    let rec = Memory.recents()
+    check("memory: only real folders come back, resolved and once", rec == ["/usr/bin", Memory.folder(tmp) ?? "?"])
+    scratch.set(Array(repeating: ["/usr/bin", "/usr/lib"], count: 500) + [["/bin"]] + [[7]], forKey: "openFolders")
+    check("memory: open folders are deduplicated and capped", Memory.openGroups() == [["/usr/bin", "/usr/lib"]])
+    scratch.set([0x1000000, -1], forKey: "colors")
+    check("memory: colours out of range are refused", Memory.colors() == nil)
+    Memory.setColors(bg: 0x011627, fg: 0xd6deeb)
+    check("memory: colours round trip", Memory.colors().map { $0.bg == 0x011627 && $0.fg == 0xd6deeb } == true)
+    Memory.noteRecent("/usr/lib")
+    check("memory: the newest folder leads", Memory.recents().first == "/usr/lib")
+    Memory.clearRecents()
+    check("memory: clear empties the list", Memory.recents().isEmpty)
+    Memory.d = real
+    scratch.removePersistentDomain(forName: suite)
+
     print(failed == 0 ? "selftest ok (\(ran) checks)" : "selftest FAILED (\(failed) of \(ran))")
     return failed == 0
 }

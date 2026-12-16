@@ -47,6 +47,12 @@ final class EditorController: NSObject, NSWindowDelegate {
     // The window resizes smoothly, by the point, the way Rex does. The grid keeps its top
     // left corner; whatever is left over beside a whole cell is padding.
     private func wire() {
+        view.onDropFolders = { [weak self] folders in
+            guard let self else { return }
+            for f in folders { self.app?.openFolder(f, files: [], .tabOf(self)) }
+        }
+        // The close button's dot: unsaved changes somewhere in this window.
+        view.onModified = { [weak self] m in self?.window.isDocumentEdited = m }
         view.nvim.onExit = { [weak self] status, signaled in self?.nvimExited(status, signaled) }
     }
 
@@ -178,6 +184,7 @@ final class EditorController: NSObject, NSWindowDelegate {
     // A fresh nvim in the same window.
     private func restart() {
         view.teardown()
+        window.isDocumentEdited = false
         let v = EditorView(frame: view.frame, opts: opts, scale: scale, title: view.title)
         view = v
         window.contentView = v
@@ -220,12 +227,18 @@ final class EditorController: NSObject, NSWindowDelegate {
     }
 }
 
-final class AppDelegate: NSObject, NSApplicationDelegate {
+// Where a newly opened folder goes.
+enum Placement {
+    case tab                       // a tab of the window in front
+    case window                    // a window of its own
+    case tabOf(EditorController)   // a tab of that window
+}
+
+final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     let opts: Options
     private(set) var controllers: [EditorController] = []
     private var timers: [Timer] = []
     private var done = false
-    private let lastFolderKey = "lastFolder"
     // KEEL_DEBUG=DIR at launch: SIGUSR1 writes every window's state and picture into DIR,
     // SIGUSR2 asks the app to quit the way Cmd+Q does, and windows open without taking
     // focus. For checking a real launch by script.
@@ -307,57 +320,83 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
         if folders.count == 1 {
             // The `keel` command sends the current folder with the file: the file opens there.
-            openFolder(folders[0], files: files, asTab: true)
+            openFolder(folders[0], files: files, .tab)
             return
         }
         if folders.isEmpty && files.isEmpty && controllers.isEmpty {
             NSApp.terminate(nil)
             return
         }
-        for f in folders { openFolder(f, files: [], asTab: true) }
+        for f in folders { openFolder(f, files: [], .tab) }
         for file in files {
             // Otherwise a file joins the window whose folder holds it, deepest first.
             let home = controllers.filter { file.hasPrefix($0.folder + "/") }.max { $0.folder.count < $1.folder.count }
             if let home {
-                openFolder(home.folder, files: [file], asTab: true)
+                openFolder(home.folder, files: [file], .tab)
             } else {
-                openFolder((file as NSString).deletingLastPathComponent, files: [file], asTab: true)
+                openFolder((file as NSString).deletingLastPathComponent, files: [file], .tab)
             }
         }
     }
 
-    // Launched with nothing to open (Dock, hotkey): go back to the last folder.
+    // Launched with nothing to open (Dock, Spotlight, a hotkey): the desk comes back as it
+    // was at the last quit, every folder in its window and tab, and the one that had focus
+    // in front. With none remembered, the last folder; with no last folder, the picker.
+    // Windows only: what each nvim shows is the config's business.
     func applicationOpenUntitledFile(_ sender: NSApplication) -> Bool {
         if opts.testMode { return true }
-        if let last = UserDefaults.standard.string(forKey: lastFolderKey),
-           case .folder(let p)? = validateOpenURL(URL(fileURLWithPath: last)) {
-            openFolder(p, files: [], asTab: true)
+        // A Dock click with every window minimised lands here too. Just bring one back.
+        if let c = controllers.first(where: { $0.folder == Memory.recents().first }) ?? controllers.last {
+            c.focus()
+            return true
+        }
+        let groups = Memory.openGroups()
+        let recent = Memory.recents()
+        if !groups.isEmpty {
+            restoring = true
+            for g in groups {
+                var host: EditorController?
+                for f in g { host = openFolder(f, files: [], host.map { .tabOf($0) } ?? .window) }
+            }
+            restoring = false
+            if let first = recent.first, let c = controllers.first(where: { $0.folder == first }) { c.focus() }
+            saveOpen()
+        } else if let last = recent.first {
+            openFolder(last, files: [], .tab)
         } else {
-            pickFolder(asTab: false)
+            pickFolder(.window)
         }
         return true
     }
 
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool { true }
 
-    func openFolder(_ folder: String, files: [String], asTab: Bool) {
+    @discardableResult
+    func openFolder(_ folder: String, files: [String], _ place: Placement) -> EditorController {
         if let c = controllers.first(where: { $0.folder == folder }) {
             c.focus()
             for f in files { c.view.edit(f) }
             activate()
-            return
+            return c
         }
-        let host = NSApp.keyWindow.flatMap { w in controllers.first { $0.window === w } } ?? controllers.last
+        var host: EditorController?
+        switch place {
+        case .tab: host = NSApp.keyWindow.flatMap { w in controllers.first { $0.window === w } } ?? controllers.last
+        case .window: host = nil
+        case .tabOf(let h): host = controllers.contains { $0 === h } ? h : nil
+        }
         let c = EditorController(folder: folder, files: files, opts: opts, app: self)
         if debugDir != nil { c.view.model.counts = [:] }
         controllers.append(c)
-        if asTab, let host { host.window.addTabbedWindow(c.window, ordered: .above) }
+        if let host { host.window.addTabbedWindow(c.window, ordered: .above) }
         c.focus()
         activate()
         c.start()
+        saveOpen()
+        return c
     }
 
-    private func pickFolder(asTab: Bool) {
+    private func pickFolder(_ place: Placement) {
         let p = NSOpenPanel()
         p.canChooseDirectories = true
         p.canChooseFiles = false
@@ -369,13 +408,84 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             if controllers.isEmpty { NSApp.terminate(nil) }
             return
         }
-        openFolder(path, files: [], asTab: asTab)
+        openFolder(path, files: [], place)
     }
 
-    @objc func openFolderPanel(_ sender: Any?) { pickFolder(asTab: false) }
-    @objc func newTab(_ sender: Any?) { pickFolder(asTab: true) }
+    @objc func openFolderPanel(_ sender: Any?) { pickFolder(.window) }
+    @objc func newTab(_ sender: Any?) { pickFolder(.tab) }
     // The "+" in the tab bar.
-    @objc func newWindowForTab(_ sender: Any?) { pickFolder(asTab: true) }
+    @objc func newWindowForTab(_ sender: Any?) { pickFolder(.tab) }
+
+    // MARK: remembered folders
+
+    private var restoring = false
+
+    // The open folders, as windows of tabs in their on-screen order. Kept current as
+    // windows come and go, and taken once more when a quit starts, so a cancelled or
+    // half-finished quit never shrinks it.
+    private func saveOpen() {
+        guard !opts.testMode, !quitting, !restoring else { return }
+        var seen = Set<ObjectIdentifier>()
+        var groups: [[String]] = []
+        for c in controllers where !seen.contains(ObjectIdentifier(c.window)) {
+            var g: [String] = []
+            for w in c.window.tabbedWindows ?? [c.window] {
+                seen.insert(ObjectIdentifier(w))
+                if let o = controllers.first(where: { $0.window === w }) { g.append(o.folder) }
+            }
+            if !g.isEmpty { groups.append(g) }
+        }
+        Memory.setOpenGroups(groups)
+    }
+
+    // Recent folders for File > Open Recent and the Dock menu: the folder name, with
+    // where it lives when two share a name, and the Finder icon.
+    private func recentItems() -> [NSMenuItem] {
+        let paths = Memory.recents()
+        let names = paths.map { ($0 as NSString).lastPathComponent }
+        return paths.enumerated().map { i, p in
+            var title = names[i]
+            if names.filter({ $0 == title }).count > 1 {
+                title += " — " + ((p as NSString).deletingLastPathComponent as NSString).abbreviatingWithTildeInPath
+            }
+            let item = NSMenuItem(title: title, action: #selector(openRecent(_:)), keyEquivalent: "")
+            item.target = self
+            item.representedObject = p
+            item.toolTip = (p as NSString).abbreviatingWithTildeInPath
+            let icon = NSWorkspace.shared.icon(forFile: p)
+            icon.size = NSSize(width: 16, height: 16)
+            item.image = icon
+            return item
+        }
+    }
+
+    @objc func openRecent(_ sender: NSMenuItem) {
+        // Checked again: the folder may have moved since the menu was built.
+        guard let p = Memory.folder(sender.representedObject) else {
+            NSSound.beep()
+            return
+        }
+        openFolder(p, files: [], .tab)
+    }
+
+    @objc func clearRecent(_ sender: Any?) { Memory.clearRecents() }
+
+    func menuNeedsUpdate(_ menu: NSMenu) {
+        menu.removeAllItems()
+        let items = recentItems()
+        for i in items { menu.addItem(i) }
+        if !items.isEmpty { menu.addItem(.separator()) }
+        let clear = menu.addItem(withTitle: "Clear Menu", action: items.isEmpty ? nil : #selector(clearRecent(_:)), keyEquivalent: "")
+        clear.target = self
+    }
+
+    func applicationDockMenu(_ sender: NSApplication) -> NSMenu? {
+        let m = NSMenu()
+        for i in recentItems() { m.addItem(i) }
+        if !m.items.isEmpty { m.addItem(.separator()) }
+        m.addItem(withTitle: "Open Folder…", action: #selector(openFolderPanel(_:)), keyEquivalent: "").target = self
+        return m
+    }
 
     func started(_ c: EditorController) {
         if opts.testMode {
@@ -386,11 +496,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func active(_ c: EditorController) {
-        if !opts.testMode { UserDefaults.standard.set(c.folder, forKey: lastFolderKey) }
+        if opts.testMode || restoring { return }
+        Memory.noteRecent(c.folder)
+        // Tabs may have been dragged between windows since the last save.
+        saveOpen()
     }
 
     func remove(_ c: EditorController) {
         controllers.removeAll { $0 === c }
+        saveOpen()
         if quitting && !asking && controllers.isEmpty {
             quitting = false
             NSApp.reply(toApplicationShouldTerminate: true)
@@ -418,6 +532,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
         if opts.testMode || controllers.isEmpty { return .terminateNow }
         if quitting { return .terminateLater }
+        saveOpen()
         quitting = true
         asking = true
         for c in Array(controllers) { c.requestClose(stayed: { [weak self] in self?.cancelQuit() }) }
@@ -464,8 +579,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
         let file = menu("File")
         add(file, "Open Folder…", #selector(openFolderPanel(_:)), "o").target = self
+        let recent = NSMenu(title: "Open Recent")
+        recent.delegate = self
+        file.addItem(withTitle: "Open Recent", action: nil, keyEquivalent: "").submenu = recent
         add(file, "New Tab…", #selector(newTab(_:)), "t").target = self
         file.addItem(.separator())
+        add(file, "Save", #selector(EditorView.saveBuffer(_:)), "s")
         add(file, "Close", #selector(NSWindow.performClose(_:)), "w")
 
         let edit = menu("Edit")
@@ -530,6 +649,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 switch name {
                 case "copy": c.view.copy(nil)
                 case "paste": c.view.paste(nil)
+                case "save": c.view.saveBuffer(nil)
                 default: FileHandle.standardError.write("unknown action \(name)\n".data(using: .utf8)!)
                 }
             }

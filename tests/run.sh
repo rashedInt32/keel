@@ -44,6 +44,12 @@ run open     ""      --open "0.4:$ODD" -- plain.txt
 run type     ""      --type '0.4:ohello <b> ünï 漢' -- plain.txt
 # Select mode: Cmd+C must copy, not type over the selection.
 run copy     copy    --keys '0.4:1:1:gg0vllll<C-g>' --action 0.6:copy --keys '0.9:1:1:<Esc>ggO<C-r>+<Esc>' -- plain.txt
+# The close button's dot, and File > Save through the default <D-s> mapping.
+cp "$T/fixtures/plain.txt" "$OUT/save.txt"
+run edited   ""      --keys '0.4:1:1:x' -- plain.txt
+run save     ""      --keys '0.4:1:1:x' --action 0.7:save -- "$OUT/save.txt"
+# Keel's own nvim hooks must leave an idle nvim idle: count SafeState for half a second.
+run quiet    ""      --keys '0.5:1:1::lua vim.g.ss = 0; vim.api.nvim_create_autocmd("SafeState", { callback = function() vim.g.ss = vim.g.ss + 1 end })<CR>' --keys "1.0:1:1::lua vim.fn.writefile({ tostring(vim.g.ss) }, '$OUT/quiet.txt')<CR>" -- plain.txt
 run crash    ""      --keys '0.4:1:1::cq<CR>' -- plain.txt
 wait
 

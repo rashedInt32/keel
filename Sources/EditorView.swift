@@ -132,6 +132,11 @@ final class EditorView: NSView {
     var padTop: CGFloat { topInset + 6 }
     var title = "" { didSet { layoutTitle() } }
 
+    // A folder or file dropped on the window. Files open here; folders go to the app.
+    var onDropFolders: (([String]) -> Void)?
+    // Whether any buffer has changes not yet written. Drives the close button's dot.
+    var onModified: ((Bool) -> Void)?
+
     // All of these come from nvim. See applyOptions and refreshTunables.
     private(set) var font = defaultFont
     private(set) var linespace: CGFloat = 0
@@ -169,8 +174,14 @@ final class EditorView: NSView {
         if let v = opts.scrollMs { scrollMs = v }
         if let v = opts.smooth { smooth = v }
         font = pickFont("")
+        // The last theme's colours, so a new window does not flash another one.
+        if !opts.testMode, let c = Memory.colors() {
+            model.defBg = c.bg
+            model.defFg = c.fg
+        }
         raster = Rasterizer(model: model, spec: font, linespace: 0, ligatures: true, scale: scale)
         super.init(frame: frame)
+        registerForDraggedTypes([.fileURL])
         let l = CALayer()
         l.actions = noActions
         layer = l
@@ -196,7 +207,13 @@ final class EditorView: NSView {
 
         model.onFlush = { [weak self] in self?.flush() }
         nvim.onRedraw = { [weak self] ev in self?.model.handleRedraw(ev) }
-        nvim.onNotify = { [weak self] name, _ in if name == "keel_ready" { self?.becameReady() } }
+        nvim.onNotify = { [weak self] name, args in
+            switch name {
+            case "keel_ready": self?.becameReady()
+            case "keel_modified": self?.onModified?(args.first?.bool ?? false)
+            default: break
+            }
+        }
     }
 
     required init?(coder: NSCoder) { fatalError() }
@@ -220,6 +237,10 @@ final class EditorView: NSView {
             guard let self else { return }
             if let chan = info.dict["id"]?.int, chan > 0 {
                 self.nvim.request("nvim_command", [.str("autocmd VimEnter * ++once call rpcnotify(\(chan), 'keel_ready')")])
+                self.nvim.request("nvim_exec_lua", [.str(EditorView.windowLua), .array([.int(Int64(chan))])]) { err, _ in
+                    if case .null = err { return }
+                    FileHandle.standardError.write("keel window script failed: \(err)\n".data(using: .utf8)!)
+                }
             }
             // One wheel step is one line here. The spring does the smoothing.
             self.nvim.request("nvim_command", [.str("autocmd VimEnter * ++once set mousescroll=ver:1,hor:6")])
@@ -231,12 +252,54 @@ final class EditorView: NSView {
         }
     }
 
+    // Runs in nvim before the config. It tells Keel when the unsaved state changes, and
+    // after the config it gives Cmd+S its Mac meaning, unless the config gave it another.
+    // A fixed script: nothing from outside is spliced into it.
+    static let windowLua = """
+        local chan = ...
+        local group = vim.api.nvim_create_augroup("keel_window", { clear = true })
+        local last = nil
+        local function changed()
+          for _, b in ipairs(vim.api.nvim_list_bufs()) do
+            local bt = vim.bo[b].buftype
+            if vim.bo[b].modified and bt ~= "nofile" and bt ~= "terminal" and bt ~= "prompt" then return true end
+          end
+          return false
+        end
+        -- Checked right away, never scheduled: scheduled work makes nvim settle again,
+        -- which would fire SafeState again, for ever.
+        local function report()
+          local m = changed()
+          if m ~= last then
+            last = m
+            vim.rpcnotify(chan, "keel_modified", m)
+          end
+        end
+        -- SafeState comes each time nvim settles after input, so an undo back to the saved
+        -- text counts too. Only events this nvim knows are asked for.
+        local events = {}
+        for _, e in ipairs({ "BufModifiedSet", "SafeState", "BufWritePost", "BufDelete", "BufWipeout" }) do
+          if vim.fn.exists("##" .. e) == 1 then events[#events + 1] = e end
+        end
+        vim.api.nvim_create_autocmd(events, { group = group, callback = report })
+        vim.api.nvim_create_autocmd("VimEnter", { group = group, once = true, callback = function()
+          report()
+          for _, mode in ipairs({ "n", "i", "x", "s" }) do
+            if vim.fn.maparg("<D-s>", mode) == "" then
+              vim.keymap.set(mode, "<D-s>", "<Cmd>update<CR>", { desc = "Save (Keel)" })
+            end
+          end
+        end })
+        """
+
     // Stops everything that could keep this view alive or ticking after its window closes.
     func teardown() {
         stopTicker()
         link?.invalidate()
         link = nil
         model.onFlush = nil
+        onDropFolders = nil
+        onModified = nil
         nvim.onRedraw = nil
         nvim.onNotify = nil
         nvim.onExit = nil
@@ -694,6 +757,7 @@ final class EditorView: NSView {
             let lum = (0.299 * Double((b >> 16) & 0xff) + 0.587 * Double((b >> 8) & 0xff) + 0.114 * Double(b & 0xff)) / 255
             window?.appearance = NSAppearance(named: lum < 0.5 ? .darkAqua : .aqua)
             layoutTitle()
+            if !opts.testMode { Memory.setColors(bg: model.defBg, fg: model.defFg) }
         }
         let animate = motion
         for gid in model.removed {
@@ -922,6 +986,9 @@ final class EditorView: NSView {
         }
     }
 
+    // File > Save. nvim decides what <D-s> does; by default it writes the buffer.
+    @objc func saveBuffer(_ sender: Any?) { nvim.input("<D-s>") }
+
     @objc func biggerFont(_ sender: Any?) { changeFontSize(1) }
     @objc func smallerFont(_ sender: Any?) { changeFontSize(-1) }
     @objc func actualFont(_ sender: Any?) { resetFontSize() }
@@ -981,6 +1048,30 @@ final class EditorView: NSView {
         if lines == 0 { return }
         let dir = lines > 0 ? "up" : "down"
         for _ in 0..<min(200, abs(lines)) { mouse("wheel", dir, e) }
+    }
+
+    // MARK: drag and drop
+
+    // Anything dropped comes from another app. Only real local folders and files pass,
+    // the same check as an open event.
+    private func dropped(_ s: NSDraggingInfo) -> [OpenTarget] {
+        let urls = s.draggingPasteboard.readObjects(forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true]) as? [URL] ?? []
+        return urls.prefix(32).compactMap(validateOpenURL)
+    }
+
+    override func draggingEntered(_ s: NSDraggingInfo) -> NSDragOperation { dropped(s).isEmpty ? [] : .copy }
+
+    override func performDragOperation(_ s: NSDraggingInfo) -> Bool {
+        let targets = dropped(s)
+        var folders: [String] = []
+        for t in targets {
+            switch t {
+            case .file(let p): edit(p)
+            case .folder(let p): folders.append(p)
+            }
+        }
+        if !folders.isEmpty { onDropFolders?(folders) }
+        return !targets.isEmpty
     }
 
     override func setFrameSize(_ s: NSSize) {
@@ -1043,7 +1134,7 @@ final class EditorView: NSView {
             "font": raster.fontFamily, "guifont": model.options["guifont"]?.str ?? "", "size": Double(font.size), "bold": font.bold, "italic": font.italic,
             "linespace": Double(linespace), "cell": [Double(raster.cellW), Double(raster.cellH)], "grid": [cols, rows],
             "scroll_ms": scrollMs, "smooth": smooth, "ligatures": ligatures, "title": title, "ready": ready,
-            "fade": fade, "dim": Double(dimAmount), "scale": Double(scale),
+            "fade": fade, "dim": Double(dimAmount), "scale": Double(scale), "edited": window?.isDocumentEdited ?? false,
             "mode": model.modeName, "cursor": [model.curGrid, model.curRow, model.curCol],
             "bg": model.defBg, "fg": model.defFg, "ticking": ticking, "grids": grids,
             "events": model.counts ?? [:], "rows_drawn": raster.count,

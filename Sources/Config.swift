@@ -98,6 +98,81 @@ func validateOpenURL(_ url: URL) -> OpenTarget? {
     }
 }
 
+// MARK: what Keel remembers
+
+// Between launches Keel keeps folder paths and the last theme colours. Never file
+// contents, never the environment. Another process can edit the defaults file, so
+// everything read back is checked again: paths through validateOpenURL, lists capped,
+// colours clamped.
+enum Memory {
+    static let maxRecent = 10
+    static let maxOpen = 32
+    private static let recentKey = "recentFolders"
+    private static let openKey = "openFolders"
+    private static let colorsKey = "colors"
+    private static let legacyKey = "lastFolder"
+    // The self-test swaps in a scratch suite, so it never touches the real settings.
+    static var d: UserDefaults = .standard
+
+    static func folder(_ v: Any?) -> String? {
+        guard let s = v as? String, s.hasPrefix("/"), s.utf8.count < 4096,
+              case .folder(let p)? = validateOpenURL(URL(fileURLWithPath: s)) else { return nil }
+        return p
+    }
+
+    // Most recent first. The folder of the window that last had focus leads.
+    static func recents() -> [String] {
+        var raw = Array((d.array(forKey: recentKey) ?? []).prefix(maxRecent * 2))
+        if let l = d.string(forKey: legacyKey) { raw.append(l) }
+        var out: [String] = []
+        for v in raw {
+            if let p = folder(v), !out.contains(p) { out.append(p) }
+            if out.count == maxRecent { break }
+        }
+        return out
+    }
+
+    static func noteRecent(_ p: String) {
+        var r = ((d.array(forKey: recentKey) as? [String]) ?? []).filter { $0 != p }
+        r.insert(p, at: 0)
+        d.set(Array(r.prefix(maxRecent)), forKey: recentKey)
+        d.removeObject(forKey: legacyKey)
+    }
+
+    static func clearRecents() {
+        d.removeObject(forKey: recentKey)
+        d.removeObject(forKey: legacyKey)
+    }
+
+    // The folders open at the last quit, as windows of tabs.
+    static func openGroups() -> [[String]] {
+        var seen = Set<String>()
+        var out: [[String]] = []
+        for g in (d.array(forKey: openKey) ?? []).prefix(maxOpen) {
+            var group: [String] = []
+            for v in ((g as? [Any]) ?? []).prefix(maxOpen) where seen.count < maxOpen {
+                if let p = folder(v), seen.insert(p).inserted { group.append(p) }
+            }
+            if !group.isEmpty { out.append(group) }
+        }
+        return out
+    }
+
+    static func setOpenGroups(_ g: [[String]]) { d.set(g, forKey: openKey) }
+
+    static func colors() -> (bg: Int, fg: Int)? {
+        guard let a = d.array(forKey: colorsKey) as? [Int], a.count == 2,
+              (0...0xffffff).contains(a[0]), (0...0xffffff).contains(a[1]) else { return nil }
+        return (a[0], a[1])
+    }
+
+    static func setColors(bg: Int, fg: Int) {
+        guard (0...0xffffff).contains(bg), (0...0xffffff).contains(fg) else { return }
+        if let c = colors(), c.bg == bg, c.fg == fg { return }
+        d.set([bg, fg], forKey: colorsKey)
+    }
+}
+
 // MARK: shell environment
 
 // A Dock or hotkey launch has almost no environment: no Homebrew, no node, no keys the
