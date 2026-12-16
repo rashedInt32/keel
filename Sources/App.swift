@@ -110,8 +110,12 @@ final class EditorController: NSObject, NSWindowDelegate {
         view.nvim.notify("nvim_command", [.str("confirm qa")])
         // nvim answers this one even while it waits at a prompt. Silence means it is stuck.
         view.nvim.request("nvim_get_mode", []) { [weak self] _, _ in self?.unanswered = false }
-        // This one is answered only once nvim is back in its main loop, still running.
-        view.nvim.request("nvim_eval", [.str("1")]) { _, _ in stayed?() }
+        // This one is answered once nvim is back in its main loop. It is also answered by an
+        // nvim on its way out, while its exit autocmds wait on something (an LSP shutdown).
+        // v:exiting tells the two apart: it stays null only if nvim carries on.
+        view.nvim.request("nvim_eval", [.str("v:exiting")]) { err, res in
+            if case .null = err, case .null = res { stayed?() }
+        }
     }
 
     private func offerForceClose() {
