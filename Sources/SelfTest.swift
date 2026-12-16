@@ -75,6 +75,20 @@ func selfTest() -> Bool {
     var survived = false
     do { _ = try hostile.read() } catch { survived = true }
     check("msgpack huge length does not allocate", survived)
+    // skip() must land exactly where read() does, and wait on a value cut short.
+    var big = MPWriter()
+    big.write(.array([.int(2), .str("redraw"), .array([.array([.str("grid_line"), .map([(.str("k"), .double(1.5))]),
+        .bin([1, 2, 3]), .ext(3, [0, 1]), .int(-70000), .int(5_000_000_000), .str(String(repeating: "x", count: 300))])])]))
+    var sk = MPReader(bytes: big.out, pos: 0)
+    check("msgpack skip walks a whole value", (try? sk.skip()) != nil && sk.pos == big.out.count)
+    var cut = MPReader(bytes: Array(big.out.dropLast(5)), pos: 0)
+    var skipWaits = false
+    do { try cut.skip() } catch MPError.needMore { skipWaits = true } catch {}
+    check("msgpack skip waits on a cut value", skipWaits)
+    var hostileSkip = MPReader(bytes: [0xdd, 0xff, 0xff, 0xff, 0xff], pos: 0)
+    var skipSurvived = false
+    do { try hostileSkip.skip() } catch MPError.needMore { skipSurvived = true } catch {}
+    check("msgpack skip survives a huge length", skipSurvived)
 
     // model
     let m = Model()

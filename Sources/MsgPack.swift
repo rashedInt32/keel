@@ -87,6 +87,48 @@ struct MPReader {
         return .ext(t, try take(n))
     }
 
+    private mutating func advance(_ n: Int) throws {
+        guard n <= bytes.count - pos else { throw MPError.needMore }
+        pos += n
+    }
+
+    // Walks one value without building it, so a message that is still arriving costs a
+    // quick scan instead of a full parse each time more bytes come in. Iterative: a
+    // deeply nested value cannot run the stack out.
+    mutating func skip() throws {
+        var left = 1
+        while left > 0 {
+            left -= 1
+            let b = try u8()
+            switch b {
+            case 0x00...0x7f, 0xc0, 0xc2, 0xc3, 0xe0...0xff: break
+            case 0x80...0x8f: left += 2 * Int(b & 0x0f)
+            case 0x90...0x9f: left += Int(b & 0x0f)
+            case 0xa0...0xbf: try advance(Int(b & 0x1f))
+            case 0xc4, 0xd9: try advance(Int(try be(1)))
+            case 0xc5, 0xda: try advance(Int(try be(2)))
+            case 0xc6, 0xdb: try advance(Int(try be(4)))
+            case 0xc7: try advance(Int(try be(1)) + 1)
+            case 0xc8: try advance(Int(try be(2)) + 1)
+            case 0xc9: try advance(Int(try be(4)) + 1)
+            case 0xca, 0xce, 0xd2: try advance(4)
+            case 0xcb, 0xcf, 0xd3: try advance(8)
+            case 0xcc, 0xd0: try advance(1)
+            case 0xcd, 0xd1: try advance(2)
+            case 0xd4: try advance(2)
+            case 0xd5: try advance(3)
+            case 0xd6: try advance(5)
+            case 0xd7: try advance(9)
+            case 0xd8: try advance(17)
+            case 0xdc: left += Int(try be(2))
+            case 0xdd: left += Int(try be(4))
+            case 0xde: left += 2 * Int(try be(2))
+            case 0xdf: left += 2 * Int(try be(4))
+            default: throw MPError.invalid
+            }
+        }
+    }
+
     mutating func read() throws -> MP {
         let b = try u8()
         switch b {

@@ -62,7 +62,10 @@ final class Nvim {
                 var r = MPReader(bytes: buf, pos: 0)
                 var consumed = 0
                 while r.pos < buf.count {
+                    // A big redraw arrives in many reads. Until all of it is here, only scan.
+                    var probe = r
                     do {
+                        try probe.skip()
                         msgs.append(try r.read())
                         consumed = r.pos
                     } catch MPError.needMore {
