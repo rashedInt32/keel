@@ -65,9 +65,13 @@ window does not flash another theme.
 | Ligatures | `vim.g.keel_ligatures`, default true. |
 | Float and dimming motion on or off | `vim.g.keel_fade`, default true. With false, floats come and go at once and splits dim at once. |
 | How far an inactive split fades | `vim.g.keel_dim`, 0 to 0.8, default 0.25. `false` turns it off. |
+| See-through background | `vim.g.keel_opacity`, 0.5 to 1, default 1. Below 1 the editor background lets the desktop through. |
+| Blur | `vim.g.keel_blur`, 0 to 30, default 0. Blurs what shows through: the desktop behind a see-through window, and what is under a blended float. |
+| Float transparency | nvim's own `winblend` and `pumblend`. Keel has no setting for it. |
 
 - `vim.g.keel` is `true` before the config runs. Use it to guard Keel-only settings.
-- The `vim.g.keel_*` values are read at startup and each time the window gets focus.
+- The `vim.g.keel_*` values are read at startup, each time the window gets focus, and
+  each time the command line closes. `:let g:keel_opacity = 0.85` applies at once.
 - nvim 0.12 ships a default `guifont` list. Without a `guifont` line the font is
   Menlo. Set `guifont` in the config.
 - Cell height is the font's natural line height plus `linespace`, rounded to whole
@@ -108,7 +112,11 @@ window does not flash another theme.
 
 ## Look
 
-- Opaque background from the colorscheme. No glass.
+- The background is the colorscheme's, opaque by default. With `vim.g.keel_opacity`
+  below 1 it is glass: only cells in the default background let the desktop through.
+  Every other background, a float's `NormalFloat` included, stays solid, as in a
+  terminal with background opacity. A float in the default background is clear glass,
+  and the text under it does not show. `vim.g.keel_blur` frosts the desktop behind.
 - The title bar shows only the folder name, dimmed.
 - A float drawn with a rounded or single box border takes that shape. Round corners are
   cut round, and the shadow follows the shape. The half cells outside the line show the
@@ -150,6 +158,10 @@ What the Keel column leaves open:
 - On 2026-12-16 the machine was busier. The build from before the floats work scrolled
   at 19.6 to 20.7% in the same sitting, against 18.4 to 19.9% for this one. Both sit
   near the limit that day; the 15.4% figure was a quieter machine.
+- Glass is not measured against these limits. In one sitting, a flush while scrolling
+  took 1.76 ms on average with glass and 1.70 ms without (3 runs each, headless). The
+  extra work of see-through rows and blur falls on the window server, and that is not
+  measured yet.
 
 ## Design
 
@@ -169,9 +181,20 @@ What the Keel column leaves open:
   appears or hides. While a float shows, its plate is checked on each flush and redrawn
   only when a colour changed. With no float on screen the pass does nothing.
 - Floats are drawn edge to edge, never trimmed. A blended row is a bitmap with alpha.
+- Glass: rows are bitmaps with alpha, and cells in the default background stay clear.
+  The view's own background is the colorscheme's at `keel_opacity`. Each grid is cut
+  where a solid float above covers it, as nvim's compositor would leave only the float
+  there; a blended float cuts nothing. A plate's colours carry alpha, so a cut-away edge
+  over glass stays glass. A float's shadow is masked to fall only outside its shape.
+- Blur uses two calls that are not public API, the ones terminals and macOS menus use:
+  `CGSSetWindowBackgroundBlurRadius` for the desktop behind the window, and a
+  `CABackdropLayer` with a Gaussian `CAFilter` under a blended float. Both are looked
+  up by name at run time. When one is missing, nothing is blurred and nothing fails.
 - Keel runs one fixed Lua script in nvim before the config. It reports the unsaved
   state through `rpcnotify` from `SafeState` and the buffer write and delete events,
-  checked at once and never scheduled, so an idle nvim stays idle.
+  checked at once and never scheduled, so an idle nvim stays idle. When the command
+  line closes it tells Keel to read the `vim.g.keel_*` values again. That one is
+  scheduled, because the command runs after `CmdlineLeave`.
 
 ## Safety
 

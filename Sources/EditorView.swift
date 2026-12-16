@@ -57,6 +57,7 @@ struct PlaceKey: Equatable {
     var float: Bool
     var clear: Bool
     var bg: Int
+    var glass: Bool
 }
 
 final class RowLayer {
@@ -95,7 +96,10 @@ final class GridView {
     var covered = false        // hidden under higher floats, as a layout's root box is
     var flat = false           // stands inside a panel, a split or over everything: no shadow
     var baseHl: Int? = nil     // the highlight most rows end in: this grid's own background
-    var plateColors: [Int] = []
+    var plateColors: [UInt32] = []  // premultiplied ARGB, one per cell
+    var shapePath: CGPath?     // the border's shape; nil for a plain rectangle
+    var cut: CGPath?           // glass: where solid floats above hide this grid
+    var frost: CALayer?        // blurs what shows through a blended float (vim.g.keel_blur)
 
     init(grid: Grid) {
         self.grid = grid
@@ -234,6 +238,7 @@ final class EditorView: NSView {
             switch name {
             case "keel_ready": self?.becameReady()
             case "keel_modified": self?.onModified?(args.first?.bool ?? false)
+            case "keel_tune": self?.refreshTunables()
             default: break
             }
         }
@@ -305,6 +310,11 @@ final class EditorView: NSView {
           if vim.fn.exists("##" .. e) == 1 then events[#events + 1] = e end
         end
         vim.api.nvim_create_autocmd(events, { group = group, callback = report })
+        -- A command line just closed: `:let g:keel_blur = 16` may have changed a setting.
+        -- The command runs after CmdlineLeave, so Keel is told once it has run.
+        vim.api.nvim_create_autocmd("CmdlineLeave", { group = group, callback = function()
+          vim.schedule(function() vim.rpcnotify(chan, "keel_tune") end)
+        end })
         -- Cmd+C: copy the selection, decided here so it keeps its place among the keys.
         vim.keymap.set("x", "<Plug>(keel-copy)", '"+y')
         vim.keymap.set("s", "<Plug>(keel-copy)", '<C-g>"+y')
@@ -342,13 +352,13 @@ final class EditorView: NSView {
         pendingFiles = []
     }
 
-    // vim.g.keel_scroll_ms, keel_smooth, keel_ligatures, keel_fade and keel_dim. Read at
-    // startup and again whenever the window gets focus, so a config edit applies without
-    // a restart.
+    // vim.g.keel_scroll_ms, keel_smooth, keel_ligatures, keel_fade, keel_dim, keel_opacity
+    // and keel_blur. Read at startup, whenever the window gets focus and whenever the
+    // command line closes, so `:let g:keel_blur = 16` applies at once.
     func refreshTunables() {
         guard ready, nvim.isRunning else { return }
         let lua = "return { scroll_ms = vim.g.keel_scroll_ms, smooth = vim.g.keel_smooth, ligatures = vim.g.keel_ligatures, "
-            + "fade = vim.g.keel_fade, dim = vim.g.keel_dim }"
+            + "fade = vim.g.keel_fade, dim = vim.g.keel_dim, opacity = vim.g.keel_opacity, blur = vim.g.keel_blur }"
         nvim.request("nvim_exec_lua", [.str(lua), .array([])]) { [weak self] err, res in
             guard let self, case .null = err else { return }
             let d = res.dict
@@ -367,13 +377,53 @@ final class EditorView: NSView {
                 self.updateDim()
                 CATransaction.commit()
             }
+            // Opacity from 0.5 to 1, blur from 0 to 30. Anything else means off.
+            let op = CGFloat(min(1, max(0.5, d["opacity"]?.num ?? 1)))
+            let bl = Int(min(30, max(0, (d["blur"]?.num ?? 0).rounded())))
+            let wasGlass = self.glass
+            let glassChanged = op != self.opacity || bl != self.blur
+            self.opacity = op
+            self.blur = bl
             let lig = d["ligatures"]?.bool ?? true
-            if lig != self.ligatures {
+            if lig != self.ligatures || self.glass != wasGlass {
+                // Rows are drawn again: with glass, their default background is clear.
                 self.ligatures = lig
                 self.rebuildRaster()
                 self.flush()
             }
+            if glassChanged {
+                CATransaction.begin()
+                CATransaction.setDisableActions(true)
+                self.applyGlass()
+                self.roleKey = []
+                self.arrangeFloats()
+                CATransaction.commit()
+            }
         }
+    }
+
+    // MARK: glass
+
+    private(set) var opacity: CGFloat = 1  // vim.g.keel_opacity: the window background's share
+    private(set) var blur = 0              // vim.g.keel_blur: how far what shows through is blurred
+    var glass: Bool { opacity < 1 }
+    private(set) var blurredBehind = false
+
+    // The window background: the colorscheme's own, see-through by keel_opacity, with
+    // the desktop behind it blurred by keel_blur.
+    private func applyGlass() {
+        let c = raster.cg(model.defBg)
+        layer?.backgroundColor = glass ? c.copy(alpha: opacity) : c
+        guard let w = window else { return }
+        w.isOpaque = !glass
+        w.backgroundColor = glass ? .clear : NSColor(cgColor: c)
+        blurredBehind = blurBehind(w, glass ? blur : 0) && glass && blur > 0
+        w.invalidateShadow()
+    }
+
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        applyGlass()
     }
 
     private func applyOptions() {
@@ -389,7 +439,7 @@ final class EditorView: NSView {
     }
 
     private func rebuildRaster() {
-        raster = Rasterizer(model: model, spec: font, linespace: linespace, ligatures: ligatures, scale: scale)
+        raster = Rasterizer(model: model, spec: font, linespace: linespace, ligatures: ligatures, scale: scale, glass: glass)
         lastCursorKey = ""
         for gv in views.values {
             gv.dropRows()
@@ -482,7 +532,7 @@ final class EditorView: NSView {
         // can cost the compositor a pass, so an unchanged place sets nothing.
         let key = PlaceKey(
             frame: CGRect(x: x, y: yTop - H, width: W, height: H), z: g.z, hidden: g.hidden, float: gv.isFloat,
-            clear: gv.translucent, bg: model.defBg)
+            clear: gv.translucent, bg: model.defBg, glass: raster.glass)
         if key == gv.placed { return }
         gv.placed = key
         gv.wrapper.frame = key.frame
@@ -491,14 +541,37 @@ final class EditorView: NSView {
         gv.dim.backgroundColor = raster.cg(model.defBg)
         gv.wrapper.zPosition = CGFloat(g.z)
         gv.wrapper.isHidden = g.hidden
-        // A blended float shows what is under it, not the editor colour.
-        gv.root.backgroundColor = gv.isFloat && gv.translucent ? nil : raster.cg(model.defBg)
+        // A blended float shows what is under it, not the editor colour. With glass on,
+        // the window's own see-through background shows instead.
+        gv.root.backgroundColor = (gv.isFloat && gv.translucent) || raster.glass ? nil : raster.cg(model.defBg)
         if !gv.isFloat && !gv.shapeKey.isEmpty {
             gv.shapeKey = ""
-            gv.root.mask = nil
+            gv.shapePath = nil
+            applyMask(gv)
             gv.plate.isHidden = true
             gv.shade.shadowOpacity = 0
             gv.shade.shadowPath = nil
+            gv.shade.mask = nil
+            gv.frost?.isHidden = true
+        }
+    }
+
+    // What of a grid shows: its border's shape, less where solid floats above hide it.
+    private func applyMask(_ gv: GridView) {
+        let full = CGRect(x: 0, y: 0, width: CGFloat(gv.grid.cols) * raster.cellW, height: CGFloat(gv.grid.rows) * raster.cellH)
+        var path = gv.shapePath
+        if let cut = gv.cut { path = (path ?? CGPath(rect: full, transform: nil)).subtracting(cut) }
+        guard let p = path else {
+            gv.root.mask = nil
+            gv.dim.mask = nil
+            return
+        }
+        for l in [gv.root, gv.dim] {
+            let m = (l.mask as? CAShapeLayer) ?? CAShapeLayer()
+            m.actions = noActions
+            m.frame = full
+            m.path = p
+            l.mask = m
         }
     }
 
@@ -546,10 +619,11 @@ final class EditorView: NSView {
                 down(last, W - cw)
             }
         }
-        let key = "\(radius) \(W) \(H) \(s) \(chips) \(gv.translucent) \(model.defBg)"
+        let key = "\(radius) \(W) \(H) \(s) \(chips) \(gv.translucent) \(model.defBg) \(raster.glass)"
         if key == gv.shapeKey { return }
         gv.shapeKey = key
         let full = CGRect(x: 0, y: 0, width: W, height: H)
+        var outline = CGPath(rect: full, transform: nil)
         if radius >= 0 {
             // Where the sprite draws the lines: the middle of the edge cells.
             let t = max(1 / s, (1.0 * s).rounded() / s)
@@ -561,21 +635,33 @@ final class EditorView: NSView {
                 let cr = min(4, c.width / 2, c.height / 2)
                 shape = shape.union(CGPath(roundedRect: c, cornerWidth: cr, cornerHeight: cr, transform: nil))
             }
-            let m = (gv.root.mask as? CAShapeLayer) ?? CAShapeLayer()
+            gv.shapePath = shape
+            outline = shape
+        } else {
+            gv.shapePath = nil
+        }
+        applyMask(gv)
+        gv.shade.shadowPath = outline
+        // With glass on, a float may be see-through inside. Its shadow then falls only
+        // outside its shape, so the float is not darkened from below.
+        if raster.glass {
+            let m = CAShapeLayer()
             m.actions = noActions
             m.frame = full
-            m.path = shape
-            gv.root.mask = m
-            gv.shade.shadowPath = shape
+            let p = CGMutablePath()
+            p.addRect(full.insetBy(dx: -80, dy: -80))
+            p.addPath(outline)
+            m.path = p
+            m.fillRule = .evenOdd
+            gv.shade.mask = m
         } else {
-            gv.root.mask = nil
-            gv.shade.shadowPath = CGPath(rect: full, transform: nil)
+            gv.shade.mask = nil
         }
         gv.plate.frame = full
         gv.shade.frame = full
         // A see-through float shows what is under it, so it gets no plate.
         gv.plate.isHidden = radius < 0 || gv.translucent
-        gv.plate.backgroundColor = raster.cg(model.defBg)
+        gv.plate.backgroundColor = raster.glass ? nil : raster.cg(model.defBg)
         gv.plate.contents = nil
         gv.plateColors = []
         gv.shade.shadowColor = CGColor(gray: 0, alpha: 1)
@@ -606,11 +692,17 @@ final class EditorView: NSView {
     private func arrangeFloats() {
         let live = views.values.filter { !$0.grid.hidden && $0.grid.kind != .none }
         guard live.contains(where: { $0.isFloat }) else {
-            roleKey = []
+            if !roleKey.isEmpty {
+                roleKey = []
+                for gv in views.values where gv.cut != nil {
+                    gv.cut = nil
+                    applyMask(gv)
+                }
+            }
             return
         }
         let screen = model.grids[1].map { ($0.rows, $0.cols) } ?? (rows, cols)
-        var key = [screen.0, screen.1]
+        var key = [screen.0, screen.1, raster.glass ? 1 : 0, Int(raster.cellW * 64), Int(raster.cellH * 64)]
         for gv in live.sorted(by: { $0.grid.id < $1.grid.id }) {
             let g = gv.grid
             key += [g.id, g.posRow, g.posCol, g.cols, g.rows, g.z, gv.translucent ? 1 : 0]
@@ -618,13 +710,83 @@ final class EditorView: NSView {
         if key != roleKey {
             roleKey = key
             assignRoles(live, screen)
+            cutUnder(live)
         }
         let below = live.sorted { $0.grid.z > $1.grid.z }
         for gv in live where gv.isFloat {
             let want: Float = gv.flat ? 0 : gv.shadowBase
             if gv.shade.shadowOpacity != want { gv.shade.shadowOpacity = want }
             if !gv.plate.isHidden { paintPlate(gv, below) }
+            applyFrost(gv)
         }
+    }
+
+    // With glass on, a grid's default background is clear, so a grid under a solid float
+    // would show through that float. Each grid is cut where solid floats above cover it,
+    // as nvim's own compositor would leave only the float there. A blended float cuts
+    // nothing: what is under it is meant to show.
+    private func cutUnder(_ live: [GridView]) {
+        let cw = raster.cellW, ch = raster.cellH
+        let solid = raster.glass ? live.filter { $0.isFloat && !$0.translucent } : []
+        for gv in live {
+            let g = gv.grid, s = Span(g), H = CGFloat(g.rows) * ch
+            var cut: CGPath? = nil
+            for f in solid where f !== gv && f.grid.z > g.z {
+                let fs = Span(f.grid)
+                let r0 = max(s.r0, fs.r0), r1 = min(s.r1, fs.r1), c0 = max(s.c0, fs.c0), c1 = min(s.c1, fs.c1)
+                if r0 >= r1 || c0 >= c1 { continue }
+                let r = CGRect(
+                    x: CGFloat(c0 - s.c0) * cw, y: H - CGFloat(r1 - s.r0) * ch,
+                    width: CGFloat(c1 - c0) * cw, height: CGFloat(r1 - r0) * ch)
+                let p = CGPath(rect: r, transform: nil)
+                cut = cut.map { $0.union(p) } ?? p
+            }
+            if cut == nil && gv.cut == nil { continue }
+            gv.cut = cut
+            applyMask(gv)
+        }
+    }
+
+    // vim.g.keel_blur also frosts what shows through a blended float. The blur is the
+    // window server's own, the one macOS menus use. It is not public API, so it is
+    // looked up by name; when it is missing nothing is blurred.
+    private func applyFrost(_ gv: GridView) {
+        let want = blur > 0 && gv.translucent && !gv.covered
+        if !want {
+            if let f = gv.frost, !f.isHidden { f.isHidden = true }
+            return
+        }
+        if gv.frost == nil {
+            guard let cls = NSClassFromString("CABackdropLayer") as? CALayer.Type else { return }
+            let l = cls.init()
+            l.actions = noActions
+            l.anchorPoint = .zero
+            l.zPosition = -0.5
+            gv.wrapper.insertSublayer(l, below: gv.root)
+            gv.frost = l
+        }
+        guard let f = gv.frost else { return }
+        let full = CGRect(x: 0, y: 0, width: CGFloat(gv.grid.cols) * raster.cellW, height: CGFloat(gv.grid.rows) * raster.cellH)
+        let key = "\(blur) \(full) \(gv.shapeKey)"
+        if f.name == key && !f.isHidden { return }
+        f.name = key
+        f.isHidden = false
+        f.frame = full
+        let m = (f.mask as? CAShapeLayer) ?? CAShapeLayer()
+        m.actions = noActions
+        m.frame = full
+        m.path = gv.shapePath ?? CGPath(rect: full, transform: nil)
+        f.mask = m
+        f.filters = blurFilter(blur).map { [$0] }
+    }
+
+    private func blurFilter(_ radius: Int) -> NSObject? {
+        guard let cls = NSClassFromString("CAFilter") as? NSObject.Type else { return nil }
+        let make = NSSelectorFromString("filterWithType:")
+        guard cls.responds(to: make), let f = cls.perform(make, with: "gaussianBlur")?.takeUnretainedValue() as? NSObject
+        else { return nil }
+        f.setValue(radius, forKey: "inputRadius")
+        return f
     }
 
     private struct Span {
@@ -682,7 +844,7 @@ final class EditorView: NSView {
         let g = gv.grid
         guard g.rows > 0, g.cols > 0 else { return }
         let under = byZ.filter { $0 !== gv && $0.grid.z < g.z && !$0.covered }
-        var colors = [Int](repeating: model.defBg, count: g.rows * g.cols)
+        var colors = [UInt32](repeating: 0, count: g.rows * g.cols)
         for r in 0..<g.rows {
             let edge = r == 0 || r == g.rows - 1
             var c = 0
@@ -697,26 +859,36 @@ final class EditorView: NSView {
     }
 
     // The background a screen cell shows from the grids in `under` (top first): each
-    // grid's own background, an inactive split's fade, a blended float's share.
-    private func surface(_ row: Int, _ col: Int, _ under: [GridView]) -> Int {
+    // grid's own background, an inactive split's fade, a blended float's share. The
+    // result is premultiplied ARGB. With glass on, the default background is clear, so
+    // a veil over it keeps only its own share.
+    private func surface(_ row: Int, _ col: Int, _ under: [GridView]) -> UInt32 {
         var veils: [(Int, CGFloat)] = []
-        var out = model.defBg
+        var base: (rgb: Int, a: CGFloat) = raster.glass ? (0, 0) : (model.defBg, 1)
         for o in under {
             let og = o.grid
             let r = row - og.posRow, c = col - og.posCol
             guard r >= 0, c >= 0, r < og.rows, c < og.cols else { continue }
             let p = raster.paint(baseHl(o))
-            var rgb = p.bg
-            if og.kind == .window && o.dimTo > 0 { rgb = mix(model.defBg, over: rgb, CGFloat(o.dimTo)) }
+            // An inactive split's dim layer lies over its own background.
+            if og.kind == .window && o.dimTo > 0 { veils.append((model.defBg, CGFloat(o.dimTo))) }
             let a = o.isFloat && o.translucent ? CGFloat(100 - p.hl.blend) / 100 : 1
             if a >= 1 {
-                out = rgb
+                base = raster.glass && p.bg == model.defBg ? (0, 0) : (p.bg, 1)
                 break
             }
-            veils.append((rgb, a))
+            veils.append((p.bg, a))
         }
-        for (rgb, a) in veils.reversed() { out = mix(rgb, over: out, a) }
-        return out
+        var ch = [16, 8, 0].map { CGFloat((base.rgb >> $0) & 0xff) * base.a }
+        var alpha = base.a
+        for (rgb, a) in veils.reversed() {
+            for (i, s) in [16, 8, 0].enumerated() {
+                ch[i] = (CGFloat((rgb >> s) & 0xff) * a + ch[i] * (1 - a)).rounded()
+            }
+            alpha = a + alpha * (1 - a)
+        }
+        let a8 = UInt32((alpha * 255).rounded())
+        return a8 << 24 | UInt32(ch[0].rounded()) << 16 | UInt32(ch[1].rounded()) << 8 | UInt32(ch[2].rounded())
     }
 
     // A grid's own background: the highlight most rows end in. A cursor line or a
@@ -731,23 +903,14 @@ final class EditorView: NSView {
         return h
     }
 
-    private func mix(_ top: Int, over bottom: Int, _ a: CGFloat) -> Int {
-        var v = 0
-        for s in [16, 8, 0] {
-            let t = CGFloat((top >> s) & 0xff), b = CGFloat((bottom >> s) & 0xff)
-            v |= Int((t * a + b * (1 - a)).rounded()) << s
-        }
-        return v
-    }
-
-    private func plateImage(_ colors: [Int], _ cols: Int, _ rows: Int) -> CGImage? {
-        var px = colors.map { UInt32(0xff00_0000) | UInt32($0 & 0xffffff) }
+    private func plateImage(_ colors: [UInt32], _ cols: Int, _ rows: Int) -> CGImage? {
+        var px = colors
         let data = Data(bytes: &px, count: px.count * 4)
         guard let provider = CGDataProvider(data: data as CFData) else { return nil }
         return CGImage(
             width: cols, height: rows, bitsPerComponent: 8, bitsPerPixel: 32, bytesPerRow: cols * 4,
             space: CGColorSpace(name: CGColorSpace.sRGB)!,
-            bitmapInfo: CGBitmapInfo(rawValue: CGImageAlphaInfo.noneSkipFirst.rawValue | CGBitmapInfo.byteOrder32Little.rawValue),
+            bitmapInfo: CGBitmapInfo(rawValue: CGImageAlphaInfo.premultipliedFirst.rawValue | CGBitmapInfo.byteOrder32Little.rawValue),
             provider: provider, decode: nil, shouldInterpolate: false, intent: .defaultIntent)
     }
 
@@ -836,7 +999,7 @@ final class EditorView: NSView {
                 y = CGFloat(g.rows - 1 - row) * r.cellH
             }
             if !rl.valid || rl.hash != h {
-                rl.layer.isOpaque = !clear
+                rl.layer.isOpaque = !clear && !r.glass
                 rl.layer.contents = used > 0 ? r.image(cells, used, translucent: clear) : nil
                 rl.layer.contentsScale = r.scale
                 rl.hash = h
@@ -954,8 +1117,7 @@ final class EditorView: NSView {
         CATransaction.setDisableActions(true)
         if model.defBg != lastBg {
             lastBg = model.defBg
-            layer?.backgroundColor = raster.cg(model.defBg)
-            window?.backgroundColor = NSColor(cgColor: raster.cg(model.defBg))
+            applyGlass()
             // Window buttons and the tab bar follow the colorscheme: dark on dark, light on light.
             let b = model.defBg
             let lum = (0.299 * Double((b >> 16) & 0xff) + 0.587 * Double((b >> 8) & 0xff) + 0.114 * Double(b & 0xff)) / 255
@@ -1334,6 +1496,8 @@ final class EditorView: NSView {
                 "dim": Double(gv?.dimTo ?? 0), "shaped": gv?.root.mask != nil, "translucent": gv?.translucent ?? false,
                 "shadow": Double(gv?.shade.shadowOpacity ?? 0), "plate": !(gv?.plate.isHidden ?? true),
                 "covered": gv?.covered ?? false, "plate_ring": gv.map(plateRing) ?? [],
+                "cut": gv?.cut != nil, "opaque_rows": gv.map { v in v.rows.values.contains { $0.layer.isOpaque } } ?? false,
+                "frost": gv.map { v in v.frost.map { !$0.isHidden && !($0.filters ?? []).isEmpty } ?? false } ?? false,
                 "frame": gv.map { f in [f.wrapper.frame.minX, f.wrapper.frame.minY, f.wrapper.frame.width, f.wrapper.frame.height].map { Double($0) } } ?? [],
             ])
         }
@@ -1342,6 +1506,8 @@ final class EditorView: NSView {
             "linespace": Double(linespace), "cell": [Double(raster.cellW), Double(raster.cellH)], "grid": [cols, rows],
             "scroll_ms": scrollMs, "smooth": smooth, "ligatures": ligatures, "title": title, "ready": ready,
             "fade": fade, "dim": Double(dimAmount), "scale": Double(scale), "edited": window?.isDocumentEdited ?? false,
+            "opacity": Double(opacity), "blur": blur, "glass": glass, "blurred_behind": blurredBehind,
+            "window_opaque": window?.isOpaque ?? true, "view_alpha": Double(layer?.backgroundColor?.alpha ?? 1),
             "mode": model.modeName, "cursor": [model.curGrid, model.curRow, model.curCol],
             "bg": model.defBg, "fg": model.defFg, "ticking": ticking, "grids": grids,
             "events": model.counts ?? [:], "rows_drawn": raster.count,
@@ -1352,13 +1518,14 @@ final class EditorView: NSView {
         }
     }
 
-    // The colours on a plate's border ring, the only part of it that shows.
+    // The colours on a plate's border ring, the only part of it that shows. A solid
+    // colour reads as 0xRRGGBB; a see-through one keeps its alpha, as 0xAARRGGBB.
     private func plateRing(_ gv: GridView) -> [Int] {
         let c = gv.grid.cols, r = gv.grid.rows
         guard c > 0, gv.plateColors.count == c * r else { return [] }
         var s = Set<Int>()
         for (i, v) in gv.plateColors.enumerated() where i / c == 0 || i / c == r - 1 || i % c == 0 || i % c == c - 1 {
-            s.insert(v)
+            s.insert(v >> 24 == 0xff ? Int(v & 0xffffff) : Int(v))
         }
         return s.sorted()
     }
@@ -1372,4 +1539,18 @@ final class EditorView: NSView {
         s += "]}\n"
         try? s.write(toFile: path, atomically: true, encoding: .utf8)
     }
+}
+
+// Blur behind a window: the CoreGraphics call terminals use for a frosted background.
+// It is not public API, so it is looked up by name; when it is missing nothing is
+// blurred. Radius 0 turns the blur off. True when the window server took it.
+private typealias CGSConnectionFn = @convention(c) () -> Int32
+private typealias CGSBlurFn = @convention(c) (Int32, UInt32, UInt32) -> Int32
+
+func blurBehind(_ w: NSWindow, _ radius: Int) -> Bool {
+    let any = UnsafeMutableRawPointer(bitPattern: -2)  // RTLD_DEFAULT
+    guard w.windowNumber > 0, let c = dlsym(any, "CGSMainConnectionID"),
+          let b = dlsym(any, "CGSSetWindowBackgroundBlurRadius") else { return false }
+    let conn = unsafeBitCast(c, to: CGSConnectionFn.self)()
+    return unsafeBitCast(b, to: CGSBlurFn.self)(conn, UInt32(w.windowNumber), UInt32(max(0, radius))) == 0
 }

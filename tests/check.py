@@ -154,6 +154,42 @@ if ly:
         check("layout: a float docked across a split casts no shadow", docked[0]["shadow"] == 0, str(docked[0]["shadow"]))
     pixels("layout")
 
+gl = dump("glass")
+if gl:
+    check("glass: keel_opacity and keel_blur are read", gl["opacity"] == 0.8 and gl["blur"] == 12 and gl["glass"],
+          f"{gl['opacity']} {gl['blur']} {gl['glass']}")
+    check("glass: the window is see-through", not gl["window_opaque"] and abs(gl["view_alpha"] - 0.8) < 0.01,
+          f"{gl['window_opaque']} {gl['view_alpha']}")
+    gs = [g for g in gl["grids"] if g["kind"] in ("window", "float") and not g["hidden"]]
+    check("glass: no row is drawn opaque", not any(g["opaque_rows"] for g in gs), str([g["id"] for g in gs if g["opaque_rows"]]))
+    fs = [g for g in gs if g["kind"] == "float"]
+    split = [g for g in gs if g["kind"] == "window" and g["id"] != 1 and g["pos"][1] == 0]
+    check("glass: the split under the picker is cut where the panes are", split and split[0]["cut"], str(split[:1]))
+    panes = [g for g in fs if g["cols"] == 22 and g["rows"] == 10]
+    for p in panes:
+        # Over a clear window, the backdrop keeps only its own share: black at 40%.
+        check("glass: a pane's cut-away edge is the backdrop's veil over glass", p["plate_ring"] == [0x66000000],
+              str([hex(c) for c in p["plate_ring"]]))
+        check("glass: a pane still casts its shadow", abs(p["shadow"] - 0.36) < 0.01, str(p["shadow"]))
+    backdrop = [g for g in fs if g["cols"] == gl["grid"][0] and g["rows"] > 1]
+    check("glass: keel_blur frosts what shows through a blended float", backdrop and backdrop[0]["frost"], str(backdrop[:1]))
+    pixels("glass")
+tl = dump("tuneline")
+if tl:
+    check("tuneline: a :let applies when the command line closes", tl["opacity"] == 0.7 and tl["blur"] == 9 and tl["glass"],
+          f"{tl['opacity']} {tl['blur']}")
+to = dump("tuneoff")
+if to:
+    ws = [g for g in to["grids"] if g["kind"] == "window" and not g["hidden"]]
+    check("tuneoff: opacity 1 turns glass off again", not to["glass"] and to["window_opaque"] and to["view_alpha"] == 1,
+          f"{to['glass']} {to['window_opaque']} {to['view_alpha']}")
+    check("tuneoff: rows are drawn opaque again", any(g["opaque_rows"] for g in ws), str([g["opaque_rows"] for g in ws]))
+    pixels("tuneoff")
+ly2 = dump("layout")
+if ly2:
+    check("layout: glass is off by default", ly2["opacity"] == 1 and ly2["blur"] == 0 and ly2["window_opaque"],
+          f"{ly2['opacity']} {ly2['blur']} {ly2['window_opaque']}")
+
 pm = dump("pum")
 if pm:
     menus = [g for g in pm["grids"] if g["kind"] == "float" and not g["hidden"]]

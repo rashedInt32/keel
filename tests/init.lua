@@ -47,7 +47,12 @@ end
 -- A picker built the way snacks.nvim builds one: a dimming backdrop, an empty root box,
 -- two rounded panes that cover it, and a list inside one pane. Beside it, a sidebar
 -- split with a float docked across its full width.
-if case == "layout" then
+-- The same picker on a see-through, blurred window.
+if case == "glass" then
+  vim.g.keel_opacity = 0.8
+  vim.g.keel_blur = 12
+end
+if case == "layout" or case == "glass" then
   vim.api.nvim_create_autocmd("VimEnter", { once = true, callback = function()
     vim.cmd("botright 20vsplit")
     local side = vim.api.nvim_get_current_win()
@@ -73,6 +78,12 @@ if case == "layout" then
       height = 4, zindex = 10 })
     -- A cmdline bar across the bottom edge, the way noice.nvim draws one.
     open({ ":bar" }, { relative = "editor", row = vim.o.lines - 1, col = 0, width = vim.o.columns, height = 1, zindex = 60 })
+    if case == "glass" then
+      -- A float in the editor's own colour: with glass it is clear, and nothing under it shows.
+      local w = open({ "clear" }, { relative = "editor", row = 14, col = 4, width = 20, height = 2, border = "rounded",
+        zindex = 70 })
+      vim.wo[w].winhighlight = "Normal:Normal,FloatBorder:Normal"
+    end
   end })
 end
 

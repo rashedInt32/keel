@@ -36,6 +36,10 @@ run font     font    -- plain.txt
 run tune     tune    -- plain.txt
 run float    float   -- plain.txt
 run layout   layout  -- plain.txt
+run glass    glass   -- plain.txt
+# A setting changed at the command line applies when the command line closes.
+run tuneline ""      --keys '0.4:1:1::let g:keel_opacity = 0.7 | let g:keel_blur = 9<CR>' -- plain.txt
+run tuneoff  ""      --keys '0.4:1:1::let g:keel_opacity = 0.7<CR>' --keys '0.7:1:1::let g:keel_opacity = 1<CR>' -- plain.txt
 # nvim's own popup menu with pumblend: Ctrl+N completion in insert mode.
 run pum      pum     --keys '0.4:1:1:Go<C-n>' -- plain.txt
 run glyphs   ""      -- glyphs.txt

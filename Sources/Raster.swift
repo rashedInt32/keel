@@ -18,12 +18,14 @@ final class Rasterizer {
     private unowned let model: Model
     private var colorCache: [Int: CGColor] = [:]
     var count = 0
+    let glass: Bool  // the window background is see-through (vim.g.keel_opacity below 1)
 
     // `linespace` is nvim's option: extra points between lines.
-    init(model: Model, spec: FontSpec, linespace: CGFloat, ligatures: Bool, scale: CGFloat) {
+    init(model: Model, spec: FontSpec, linespace: CGFloat, ligatures: Bool, scale: CGFloat, glass: Bool = false) {
         self.model = model
         self.scale = scale
         self.ligatures = ligatures
+        self.glass = glass
         let plain = CTFontCreateWithName(spec.name as CFString, spec.size, nil)
         func variant(_ extra: CTFontSymbolicTraits) -> CTFont {
             var t = extra
@@ -151,10 +153,12 @@ final class Rasterizer {
 
     // `translucent`: a blended float row. Each background lets `blend` percent through;
     // the text stays solid, as in nvim's own compositor.
+    // With `glass` on, cells in the default background stay clear, so the window's
+    // see-through background shows. Every other background is drawn as usual.
     func image(_ row: [Cell], _ used: Int, translucent: Bool = false) -> CGImage? {
-        guard let ctx = context(cols: used, alpha: translucent) else { return nil }
+        guard let ctx = context(cols: used, alpha: translucent || glass) else { return nil }
         count += 1
-        if !translucent {
+        if !translucent && !glass {
             ctx.setFillColor(cg(model.defBg))
             ctx.fill(CGRect(x: 0, y: 0, width: CGFloat(used) * cellW, height: cellH))
         }
