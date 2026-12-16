@@ -271,9 +271,9 @@ final class EditorView: NSView {
         local group = vim.api.nvim_create_augroup("keel_window", { clear = true })
         local last = nil
         local function changed()
-          for _, b in ipairs(vim.api.nvim_list_bufs()) do
-            local bt = vim.bo[b].buftype
-            if vim.bo[b].modified and bt ~= "nofile" and bt ~= "terminal" and bt ~= "prompt" then return true end
+          for _, b in ipairs(vim.fn.getbufinfo({ bufmodified = 1 })) do
+            local bt = vim.bo[b.bufnr].buftype
+            if bt ~= "nofile" and bt ~= "terminal" and bt ~= "prompt" then return true end
           end
           return false
         end
