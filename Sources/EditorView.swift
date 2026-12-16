@@ -855,6 +855,8 @@ final class EditorView: NSView {
         w.add(a, forKey: "leave")
         w.opacity = 0
         CATransaction.commit()
+        // The completion block is enough on screen. This makes sure of it anywhere else.
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) { w.removeFromSuperlayer() }
     }
 
     // Like inactive panes in Rex: with more than one split, the ones without the cursor

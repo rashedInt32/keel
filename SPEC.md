@@ -58,7 +58,7 @@ window does not flash another theme.
 | Scroll length | `vim.g.keel_scroll_ms`, default 200. |
 | Smooth scroll on or off | `vim.g.keel_smooth`, default true. |
 | Ligatures | `vim.g.keel_ligatures`, default true. |
-| Float fades and split dimming on or off | `vim.g.keel_fade`, default true. |
+| Float and dimming motion on or off | `vim.g.keel_fade`, default true. With false, floats come and go at once and splits dim at once. |
 | How far an inactive split fades | `vim.g.keel_dim`, 0 to 0.8, default 0.25. `false` turns it off. |
 
 - `vim.g.keel` is `true` before the config runs. Use it to guard Keel-only settings.
@@ -93,7 +93,9 @@ window does not flash another theme.
 - With more than one split, the splits without the cursor fade toward the background
   over 0.18 s, like inactive panes in Rex. Floats, the message area, the tab line and
   the separators never fade. A float taking the cursor leaves the split under it lit.
-- `vim.g.keel_fade = false` turns the fades off. So does Reduce Motion in macOS.
+- `vim.g.keel_fade = false` stops the motion: floats come and go at once, and splits
+  still dim, at once. Reduce Motion in macOS does the same. `vim.g.keel_dim = false`
+  turns the dimming itself off.
 - The trackpad moves in whole lines. The spring smooths them.
 - A jump of a screen or more lands at once.
 - Every nvim window follows the same rule, floats included.
