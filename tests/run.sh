@@ -35,6 +35,7 @@ run default  default -- plain.txt
 run font     font    -- plain.txt
 run tune     tune    -- plain.txt
 run float    float   -- plain.txt
+run layout   layout  -- plain.txt
 # nvim's own popup menu with pumblend: Ctrl+N completion in insert mode.
 run pum      pum     --keys '0.4:1:1:Go<C-n>' -- plain.txt
 run glyphs   ""      -- glyphs.txt

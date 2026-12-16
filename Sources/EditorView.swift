@@ -91,6 +91,11 @@ final class GridView {
     var translucent: Bool { !clearRows.isEmpty }
     var shapeKey = ""
     var placed: PlaceKey?
+    var shadowBase: Float = 0  // the shadow this float's shape asks for
+    var covered = false        // hidden under higher floats, as a layout's root box is
+    var flat = false           // stands inside a panel, a split or over everything: no shadow
+    var baseHl: Int? = nil     // the highlight most rows end in: this grid's own background
+    var plateColors: [Int] = []
 
     init(grid: Grid) {
         self.grid = grid
@@ -98,6 +103,8 @@ final class GridView {
         host.masksToBounds = true
         dim.opacity = 0
         plate.isHidden = true
+        // One pixel per cell, stretched to the cell. No blur between neighbours.
+        plate.magnificationFilter = .nearest
         plate.zPosition = -2
         shade.zPosition = -1
         dim.zPosition = 1
@@ -457,6 +464,7 @@ final class EditorView: NSView {
         CATransaction.begin()
         CATransaction.setDisableActions(true)
         for gv in views.values { place(gv) }
+        arrangeFloats()
         layoutTitle()
         updateCursor()
         CATransaction.commit()
@@ -568,13 +576,179 @@ final class EditorView: NSView {
         // A see-through float shows what is under it, so it gets no plate.
         gv.plate.isHidden = radius < 0 || gv.translucent
         gv.plate.backgroundColor = raster.cg(model.defBg)
+        gv.plate.contents = nil
+        gv.plateColors = []
         gv.shade.shadowColor = CGColor(gray: 0, alpha: 1)
         gv.shade.shadowRadius = 14
         gv.shade.shadowOffset = CGSize(width: 0, height: -5)
         // A shadow under a see-through float would darken what shows through it. A float
         // under three columns wide is a scrollbar or a gutter beside another float, and
-        // its own shadow would only smudge that one.
-        gv.shade.shadowOpacity = g.cols < 3 ? 0 : gv.translucent ? 0.12 : 0.36
+        // its own shadow would only smudge that one. arrangeFloats decides whether the
+        // float casts it at all.
+        gv.shadowBase = g.cols < 3 ? 0 : gv.translucent ? 0.12 : 0.36
+    }
+
+    // MARK: what a float stands on
+
+    private var roleKey: [Int] = []
+
+    // A float's shadow and the colour of its cut-away edge depend on what is under it.
+    // - A float hidden under higher floats (a picker's empty root box) casts nothing.
+    // - A float inside an opaque float below it is part of that panel: no shadow.
+    // - A float as wide as the split it sits in is docked there (a sidebar's list or
+    //   prompt): no shadow.
+    // - A float over the whole editor is a backdrop, and one across its whole width on
+    //   the top or bottom edge is a bar (a cmdline): no shadow.
+    // - The cut-away edge shows the background of what is under it: a dimmed backdrop,
+    //   a sidebar's own colour, an inactive split's fade. A hidden float is looked through.
+    //   Text under the edge stays hidden, so no half glyph peeks out.
+    // Runs on every flush, scrolling included. With no float on screen it does nothing.
+    private func arrangeFloats() {
+        let live = views.values.filter { !$0.grid.hidden && $0.grid.kind != .none }
+        guard live.contains(where: { $0.isFloat }) else {
+            roleKey = []
+            return
+        }
+        let screen = model.grids[1].map { ($0.rows, $0.cols) } ?? (rows, cols)
+        var key = [screen.0, screen.1]
+        for gv in live.sorted(by: { $0.grid.id < $1.grid.id }) {
+            let g = gv.grid
+            key += [g.id, g.posRow, g.posCol, g.cols, g.rows, g.z, gv.translucent ? 1 : 0]
+        }
+        if key != roleKey {
+            roleKey = key
+            assignRoles(live, screen)
+        }
+        let below = live.sorted { $0.grid.z > $1.grid.z }
+        for gv in live where gv.isFloat {
+            let want: Float = gv.flat ? 0 : gv.shadowBase
+            if gv.shade.shadowOpacity != want { gv.shade.shadowOpacity = want }
+            if !gv.plate.isHidden { paintPlate(gv, below) }
+        }
+    }
+
+    private struct Span {
+        var r0, c0, r1, c1: Int  // rows r0..<r1, columns c0..<c1, in screen cells
+        init(_ g: Grid) { r0 = g.posRow; c0 = g.posCol; r1 = g.posRow + g.rows; c1 = g.posCol + g.cols }
+        init(rows: Int, cols: Int) { r0 = 0; c0 = 0; r1 = rows; c1 = cols }
+        func holds(_ o: Span) -> Bool { o.r0 >= r0 && o.c0 >= c0 && o.r1 <= r1 && o.c1 <= c1 }
+    }
+
+    private func assignRoles(_ live: [GridView], _ screen: (Int, Int)) {
+        let floats = live.filter { $0.isFloat }
+        for gv in floats { gv.covered = covered(gv, floats) }
+        let all = Span(rows: screen.0, cols: screen.1)
+        // The rows the splits use. Above is the tab line; below, statuslines and the cmdline.
+        let splits = live.filter { $0.grid.kind == .window && $0.grid.id != 1 }.map { Span($0.grid) }
+        let top = splits.map(\.r0).min() ?? 0, bottom = splits.map(\.r1).max() ?? all.r1
+        for gv in floats {
+            let g = gv.grid, s = Span(g)
+            // A bar across the whole editor on its top or bottom edge sits flat, like a statusline.
+            let bar = s.c0 <= 0 && s.c1 >= all.c1 && (s.r0 <= top || s.r1 >= bottom)
+            var flat = gv.covered || s.holds(all) || bar
+            for o in live where !flat && o !== gv {
+                let og = o.grid, os = Span(og)
+                guard os.holds(s) else { continue }
+                if o.isFloat {
+                    flat = og.z < g.z && !o.covered && !o.translucent
+                } else if og.kind == .window && og.id != 1 {
+                    flat = og.posCol == g.posCol && og.cols == g.cols
+                }
+            }
+            gv.flat = flat
+        }
+    }
+
+    // Every cell of the float lies under an opaque float drawn above it.
+    private func covered(_ gv: GridView, _ floats: [GridView]) -> Bool {
+        let g = gv.grid, s = Span(g)
+        let above = floats.filter { $0.grid.z > g.z && !$0.translucent }
+        if above.isEmpty || g.rows <= 0 || g.cols <= 0 { return false }
+        var hit = [Bool](repeating: false, count: g.rows * g.cols)
+        for o in above {
+            let os = Span(o.grid)
+            let r0 = max(s.r0, os.r0), r1 = min(s.r1, os.r1), c0 = max(s.c0, os.c0), c1 = min(s.c1, os.c1)
+            if r0 >= r1 || c0 >= c1 { continue }
+            for r in r0..<r1 {
+                let base = (r - s.r0) * g.cols - s.c0
+                for c in c0..<c1 { hit[base + c] = true }
+            }
+        }
+        return !hit.contains(false)
+    }
+
+    // The plate is one pixel per cell. Only the border ring shows; the rest is masked.
+    private func paintPlate(_ gv: GridView, _ byZ: [GridView]) {
+        let g = gv.grid
+        guard g.rows > 0, g.cols > 0 else { return }
+        let under = byZ.filter { $0 !== gv && $0.grid.z < g.z && !$0.covered }
+        var colors = [Int](repeating: model.defBg, count: g.rows * g.cols)
+        for r in 0..<g.rows {
+            let edge = r == 0 || r == g.rows - 1
+            var c = 0
+            while c < g.cols {
+                colors[r * g.cols + c] = surface(g.posRow + r, g.posCol + c, under)
+                c = edge || c == g.cols - 1 ? c + 1 : g.cols - 1
+            }
+        }
+        if colors == gv.plateColors { return }
+        gv.plateColors = colors
+        gv.plate.contents = plateImage(colors, g.cols, g.rows)
+    }
+
+    // The background a screen cell shows from the grids in `under` (top first): each
+    // grid's own background, an inactive split's fade, a blended float's share.
+    private func surface(_ row: Int, _ col: Int, _ under: [GridView]) -> Int {
+        var veils: [(Int, CGFloat)] = []
+        var out = model.defBg
+        for o in under {
+            let og = o.grid
+            let r = row - og.posRow, c = col - og.posCol
+            guard r >= 0, c >= 0, r < og.rows, c < og.cols else { continue }
+            let p = raster.paint(baseHl(o))
+            var rgb = p.bg
+            if og.kind == .window && o.dimTo > 0 { rgb = mix(model.defBg, over: rgb, CGFloat(o.dimTo)) }
+            let a = o.isFloat && o.translucent ? CGFloat(100 - p.hl.blend) / 100 : 1
+            if a >= 1 {
+                out = rgb
+                break
+            }
+            veils.append((rgb, a))
+        }
+        for (rgb, a) in veils.reversed() { out = mix(rgb, over: out, a) }
+        return out
+    }
+
+    // A grid's own background: the highlight most rows end in. A cursor line or a
+    // coloured statusline section does not change it. Worked out only when a plate asks.
+    private func baseHl(_ gv: GridView) -> Int {
+        if let h = gv.baseHl { return h }
+        let g = gv.grid
+        var votes: [Int: Int] = [:]
+        if g.cols > 0 { for row in 0..<g.rows { votes[g.cells[row][g.cols - 1].hl, default: 0] += 1 } }
+        let h = votes.max { $0.value < $1.value || ($0.value == $1.value && $0.key > $1.key) }?.key ?? 0
+        gv.baseHl = h
+        return h
+    }
+
+    private func mix(_ top: Int, over bottom: Int, _ a: CGFloat) -> Int {
+        var v = 0
+        for s in [16, 8, 0] {
+            let t = CGFloat((top >> s) & 0xff), b = CGFloat((bottom >> s) & 0xff)
+            v |= Int((t * a + b * (1 - a)).rounded()) << s
+        }
+        return v
+    }
+
+    private func plateImage(_ colors: [Int], _ cols: Int, _ rows: Int) -> CGImage? {
+        var px = colors.map { UInt32(0xff00_0000) | UInt32($0 & 0xffffff) }
+        let data = Data(bytes: &px, count: px.count * 4)
+        guard let provider = CGDataProvider(data: data as CFData) else { return nil }
+        return CGImage(
+            width: cols, height: rows, bitsPerComponent: 8, bitsPerPixel: 32, bytesPerRow: cols * 4,
+            space: CGColorSpace(name: CGColorSpace.sRGB)!,
+            bitmapInfo: CGBitmapInfo(rawValue: CGImageAlphaInfo.noneSkipFirst.rawValue | CGBitmapInfo.byteOrder32Little.rawValue),
+            provider: provider, decode: nil, shouldInterpolate: false, intent: .defaultIntent)
     }
 
     private func applyOffset(_ gv: GridView) {
@@ -671,6 +845,7 @@ final class EditorView: NSView {
             y = (y * r.scale).rounded() / r.scale
             rl.layer.frame = CGRect(x: 0, y: y, width: CGFloat(used) * r.cellW, height: r.cellH)
         }
+        gv.baseHl = nil
         g.dirtyRows.removeAll()
         g.fullCheck = false
         gc(gv)
@@ -771,6 +946,7 @@ final class EditorView: NSView {
             CATransaction.setDisableActions(true)
             updateCursor()
             updateDim()
+            arrangeFloats()
             CATransaction.commit()
             return
         }
@@ -822,6 +998,7 @@ final class EditorView: NSView {
         }
         updateCursor()
         updateDim()
+        arrangeFloats()
         CATransaction.commit()
         if opts.stats != nil { flushes.append((s - t0, (CACurrentMediaTime() - s) * 1000, raster.count - c0)) }
     }
@@ -1156,6 +1333,7 @@ final class EditorView: NSView {
                 "lines": g.cells.map { $0.map { $0.text }.joined() },
                 "dim": Double(gv?.dimTo ?? 0), "shaped": gv?.root.mask != nil, "translucent": gv?.translucent ?? false,
                 "shadow": Double(gv?.shade.shadowOpacity ?? 0), "plate": !(gv?.plate.isHidden ?? true),
+                "covered": gv?.covered ?? false, "plate_ring": gv.map(plateRing) ?? [],
                 "frame": gv.map { f in [f.wrapper.frame.minX, f.wrapper.frame.minY, f.wrapper.frame.width, f.wrapper.frame.height].map { Double($0) } } ?? [],
             ])
         }
@@ -1172,6 +1350,17 @@ final class EditorView: NSView {
         if let data = try? JSONSerialization.data(withJSONObject: d, options: [.sortedKeys]) {
             try? data.write(to: URL(fileURLWithPath: path))
         }
+    }
+
+    // The colours on a plate's border ring, the only part of it that shows.
+    private func plateRing(_ gv: GridView) -> [Int] {
+        let c = gv.grid.cols, r = gv.grid.rows
+        guard c > 0, gv.plateColors.count == c * r else { return [] }
+        var s = Set<Int>()
+        for (i, v) in gv.plateColors.enumerated() where i / c == 0 || i / c == r - 1 || i % c == 0 || i % c == c - 1 {
+            s.insert(v)
+        }
+        return s.sorted()
     }
 
     func writeStats() {

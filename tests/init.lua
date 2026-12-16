@@ -44,6 +44,38 @@ elseif case == "float" then
   end })
 end
 
+-- A picker built the way snacks.nvim builds one: a dimming backdrop, an empty root box,
+-- two rounded panes that cover it, and a list inside one pane. Beside it, a sidebar
+-- split with a float docked across its full width.
+if case == "layout" then
+  vim.api.nvim_create_autocmd("VimEnter", { once = true, callback = function()
+    vim.cmd("botright 20vsplit")
+    local side = vim.api.nvim_get_current_win()
+    vim.cmd("wincmd p")
+    local function open(lines, cfg, blend)
+      local b = vim.api.nvim_create_buf(false, true)
+      vim.api.nvim_buf_set_lines(b, 0, -1, false, lines)
+      cfg.style = "minimal"
+      local w = vim.api.nvim_open_win(b, false, cfg)
+      if blend then vim.wo[w].winblend = blend end
+      return w
+    end
+    vim.api.nvim_set_hl(0, "KeelBackdrop", { bg = "#000000" })
+    local bd = open({}, { relative = "editor", row = 0, col = 0, width = vim.o.columns, height = vim.o.lines, zindex = 40 }, 60)
+    vim.wo[bd].winhighlight = "Normal:KeelBackdrop"
+    local root = open({}, { relative = "editor", row = 2, col = 4, width = 44, height = 10, zindex = 50 })
+    open({ "files" }, { relative = "win", win = root, row = 0, col = 0, width = 20, height = 8, border = "rounded",
+      title = " Files ", zindex = 51 })
+    open({ "preview" }, { relative = "win", win = root, row = 0, col = 22, width = 20, height = 8, border = "rounded",
+      zindex = 51 })
+    open({ "a", "b", "c" }, { relative = "win", win = root, row = 2, col = 1, width = 20, height = 5, zindex = 52 })
+    open({ "docked" }, { relative = "win", win = side, row = 0, col = 0, width = vim.api.nvim_win_get_width(side),
+      height = 4, zindex = 10 })
+    -- A cmdline bar across the bottom edge, the way noice.nvim draws one.
+    open({ ":bar" }, { relative = "editor", row = vim.o.lines - 1, col = 0, width = vim.o.columns, height = 1, zindex = 60 })
+  end })
+end
+
 -- Copy and paste go through a fake clipboard, so a test never touches the real one.
 if case == "copy" then
   local store = { { "" }, "v" }

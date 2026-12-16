@@ -111,9 +111,16 @@ window does not flash another theme.
 - Opaque background from the colorscheme. No glass.
 - The title bar shows only the folder name, dimmed.
 - A float drawn with a rounded or single box border takes that shape. Round corners are
-  cut round, the shadow follows the shape, and the half cells outside the line show
-  plain editor background, as in a terminal with a transparent border. A title or
-  footer on the border stays whole, like a tab on the edge.
+  cut round, and the shadow follows the shape. The half cells outside the line show the
+  background of what lies under the float: the editor, a sidebar's own colour, a
+  picker's dimming backdrop, an inactive split's fade. Text under them stays hidden,
+  so no half glyph peeks out. A title or footer on the border stays whole, like a tab
+  on the edge.
+- Only a float that stands on its own casts a shadow. These sit flat: a float inside
+  another float (a picker's list inside its pane), a float as wide as the split it sits
+  in (a sidebar's prompt), a bar across the editor's top or bottom edge (a cmdline), a
+  backdrop over the whole editor, and a float hidden under others (a picker's empty
+  root box).
 - `winblend` and `pumblend` work. A blended float's backgrounds let that share through;
   its text stays solid. It casts a fainter shadow and has no plate.
 - Nothing else is decorative.
@@ -154,8 +161,13 @@ What the Keel column leaves open:
 - Box, block and powerline glyphs are drawn by hand so they always fill the cell.
   Rounded corners are true quarter circles, so a float's cut can match them.
 - A float has a plate, a shadow layer, the grid and a dim layer, in that order. The
-  grid is masked to the border's shape; the plate fills the cut-away edge with the
-  editor background.
+  grid is masked to the border's shape. The plate is one pixel per cell: each border
+  cell gets the background of the grids under it, top down, blended floats mixed in.
+  A grid's background is the highlight most of its rows end in, so a cursor line or a
+  statusline section never shows through as a stripe.
+- Which floats cast a shadow is worked out again only when a grid moves, resizes,
+  appears or hides. While a float shows, its plate is checked on each flush and redrawn
+  only when a colour changed. With no float on screen the pass does nothing.
 - Floats are drawn edge to edge, never trimmed. A blended row is a bitmap with alpha.
 - Keel runs one fixed Lua script in nvim before the config. It reports the unsaved
   state through `rpcnotify` from `SafeState` and the buffer write and delete events,

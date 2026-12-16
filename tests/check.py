@@ -125,6 +125,35 @@ if fl:
     check("float: defaults for the little motions", fl["fade"] is True and fl["dim"] == 0.25)
     pixels("float")
 
+ly = dump("layout")
+if ly:
+    fs = [g for g in ly["grids"] if g["kind"] == "float" and not g["hidden"]]
+    def size(c, r):
+        return [g for g in fs if g["cols"] == c and g["rows"] == r]
+    wide = [g for g in fs if g["cols"] == ly["grid"][0]]
+    backdrop, bar = [g for g in wide if g["rows"] > 1], [g for g in wide if g["rows"] == 1]
+    root, panes, inner, docked = size(44, 10), size(22, 10), size(20, 5), size(20, 4)
+    check("layout: every float arrived",
+          [len(x) for x in (backdrop, bar, root, panes, inner, docked)] == [1, 1, 1, 2, 1, 1],
+          str([(g["cols"], g["rows"]) for g in fs]))
+    if bar:
+        check("layout: a bar across the bottom edge casts no shadow", bar[0]["shadow"] == 0, str(bar[0]["shadow"]))
+    if root:
+        check("layout: a root box hidden under its panes is covered", root[0]["covered"], str(root[0]))
+        check("layout: a covered root box casts no shadow", root[0]["shadow"] == 0, str(root[0]["shadow"]))
+    if backdrop:
+        check("layout: a backdrop over the whole editor casts no shadow", backdrop[0]["shadow"] == 0, str(backdrop[0]["shadow"]))
+    for p in panes:
+        check("layout: each rounded pane casts its own shadow", abs(p["shadow"] - 0.36) < 0.01, str(p["shadow"]))
+        # habamax Normal is #1c1c1c. The backdrop is black and lets 60% through: 0x1c * 0.6 = 0x11.
+        check("layout: a pane's cut-away edge shows the dimmed editor, not the root box", p["plate_ring"] == [0x111111],
+              str([hex(c) for c in p["plate_ring"]]))
+    if inner:
+        check("layout: a float inside a pane casts no shadow", inner[0]["shadow"] == 0, str(inner[0]["shadow"]))
+    if docked:
+        check("layout: a float docked across a split casts no shadow", docked[0]["shadow"] == 0, str(docked[0]["shadow"]))
+    pixels("layout")
+
 pm = dump("pum")
 if pm:
     menus = [g for g in pm["grids"] if g["kind"] == "float" and not g["hidden"]]
