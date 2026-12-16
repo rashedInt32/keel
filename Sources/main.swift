@@ -17,6 +17,7 @@ import AppKit
 //   --dump SEC:PATH    write the editor state as JSON at SEC
 //   --open SEC:PATH    open PATH at SEC, the way an open event would
 //   --type SEC:TEXT    press TEXT key by key at SEC, through the real keyDown path
+//   --action SEC:NAME  run a menu action at SEC: copy or paste
 //   --keys AT:RATE:COUNT:KEYS   send KEYS COUNT times at RATE Hz, starting at AT seconds
 //   --stats PATH       write frame and flush timings as JSON on exit
 //   --quit-at SEC
@@ -66,6 +67,7 @@ while i < argv.count {
     case "--dump": if let v = timed(next()) { opts.dumps.append(v) }
     case "--open": if let v = timed(next()) { opts.opens.append(v) }
     case "--type": if let v = timed(next()) { opts.types.append(v) }
+    case "--action": if let v = timed(next()) { opts.actions.append(v) }
     case "--keys":
         let p = next().split(separator: ":", maxSplits: 3, omittingEmptySubsequences: false).map(String.init)
         if p.count == 4, let at = Double(p[0]), let rate = Double(p[1]), let n = Int(p[2]) {

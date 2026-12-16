@@ -41,6 +41,8 @@ run jump     ""      --keys '0.4:1:1:G' -- plain.txt
 run fontkey  ""      --keys '0.4:1:1::set guifont=Menlo:h18<CR>' -- plain.txt
 run open     ""      --open "0.4:$ODD" -- plain.txt
 run type     ""      --type '0.4:ohello <b> ünï 漢' -- plain.txt
+# Select mode: Cmd+C must copy, not type over the selection.
+run copy     copy    --keys '0.4:1:1:gg0vllll<C-g>' --action 0.6:copy --keys '0.9:1:1:<Esc>ggO<C-r>+<Esc>' -- plain.txt
 run crash    ""      --keys '0.4:1:1::cq<CR>' -- plain.txt
 wait
 

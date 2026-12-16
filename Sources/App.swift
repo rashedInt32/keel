@@ -518,6 +518,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 }
             }
         }
+        for (t, name) in opts.actions {
+            after(t) {
+                switch name {
+                case "copy": c.view.copy(nil)
+                case "paste": c.view.paste(nil)
+                default: FileHandle.standardError.write("unknown action \(name)\n".data(using: .utf8)!)
+                }
+            }
+        }
         for k in opts.keys { after(k.at) { [weak self] in self?.run(c, k.keys, rate: k.rate, count: k.count) } }
         if let q = opts.quitAt {
             after(q) { [weak self] in

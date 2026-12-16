@@ -27,3 +27,11 @@ elseif case == "tune" then
 elseif case == "nolig" then
   vim.g.keel_ligatures = false
 end
+
+-- Copy and paste go through a fake clipboard, so a test never touches the real one.
+if case == "copy" then
+  local store = { { "" }, "v" }
+  local function put(lines, regtype) store = { lines, regtype } end
+  local function get() return store end
+  vim.g.clipboard = { name = "keel-test", copy = { ["+"] = put, ["*"] = put }, paste = { ["+"] = get, ["*"] = get } }
+end

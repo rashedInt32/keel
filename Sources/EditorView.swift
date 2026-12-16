@@ -9,6 +9,7 @@ struct Options {
     var dumps: [(Double, String)] = []
     var opens: [(Double, String)] = []
     var types: [(Double, String)] = []
+    var actions: [(Double, String)] = []
     var keys: [(at: Double, rate: Double, count: Int, keys: String)] = []
     var stats: String? = nil
     var quitAt: Double? = nil
@@ -695,8 +696,18 @@ final class EditorView: NSView {
     }
 
     @objc func copy(_ sender: Any?) {
-        // Only a visual selection has something to copy. Elsewhere `"+y` would wait for a motion.
-        if model.modeName.hasPrefix("visual") { nvim.input("\"+y") }
+        // Only a selection has something to copy. Elsewhere `"+y` would wait for a motion.
+        // The redraw mode name is "visual" in Select mode too, where the keys would be typed
+        // over the selection. nvim_get_mode tells them apart; Select switches to Visual first.
+        guard model.modeName.hasPrefix("visual") else { return }
+        nvim.request("nvim_get_mode", []) { [weak self] err, res in
+            guard let self, case .null = err, let m = res.dict["mode"]?.str, let c = m.unicodeScalars.first else { return }
+            switch c {
+            case "v", "V", "\u{16}": self.nvim.input("\"+y")
+            case "s", "S", "\u{13}": self.nvim.input("<C-g>\"+y")
+            default: break
+            }
+        }
     }
 
     @objc func paste(_ sender: Any?) {

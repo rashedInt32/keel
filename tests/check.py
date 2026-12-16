@@ -148,6 +148,12 @@ if ty:
     check("type: key presses reach nvim through the text input path", "hello <b> ünï 漢" in text(ty), text(ty)[:200])
     check("type: typing left nvim in insert mode", ty["mode"] == "insert", ty["mode"])
 
+cp = dump("copy")
+if cp:
+    lines = [l for g in cp["grids"] if g["kind"] == "window" for l in g["lines"]]
+    check("copy: Select mode keeps the selected text", any(l.startswith("line 001  the quick") for l in lines), str(lines[:2]))
+    check("copy: Select mode copies the selection", any(l.rstrip() == "line" for l in lines), str(lines[-6:]))
+
 try:
     with open(f"{out}/crash.out") as fh:
         crash = fh.read()
