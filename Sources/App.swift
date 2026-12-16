@@ -11,6 +11,9 @@ final class EditorController: NSObject, NSWindowDelegate {
     private var initialFiles: [String]
     private var kvo: NSKeyValueObservation?
     private var gone = false
+    // Set while an app quit waits on this window. Its closing must not rewrite the
+    // remembered desk, even if the quit itself timed out meanwhile.
+    var leavingWithApp = false
 
     init(folder: String, files: [String], opts: Options, app: AppDelegate) {
         self.folder = folder
@@ -504,7 +507,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     func remove(_ c: EditorController) {
         controllers.removeAll { $0 === c }
-        saveOpen()
+        if !c.leavingWithApp { saveOpen() }
         if quitting && !asking && controllers.isEmpty {
             quitting = false
             NSApp.reply(toApplicationShouldTerminate: true)
@@ -535,7 +538,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         saveOpen()
         quitting = true
         asking = true
-        for c in Array(controllers) { c.requestClose(stayed: { [weak self] in self?.cancelQuit() }) }
+        for c in Array(controllers) {
+            c.leavingWithApp = true
+            c.requestClose(stayed: { [weak self, weak c] in
+                c?.leavingWithApp = false
+                self?.cancelQuit()
+            })
+        }
         asking = false
         if controllers.isEmpty {
             quitting = false
