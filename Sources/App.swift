@@ -90,12 +90,41 @@ final class EditorController: NSObject, NSWindowDelegate {
         window.makeFirstResponder(view)
     }
 
-    // Asks nvim to quit. With unsaved buffers nvim shows its own prompt, and the window stays.
-    func requestClose() {
-        if view.nvim.isRunning {
-            view.nvim.notify("nvim_command", [.str("confirm qa")])
-        } else if window.attachedSheet == nil {
+    private var askedAt = 0.0   // when the last close request went out
+    private var unanswered = false  // true until nvim shows any sign of life after it
+
+    // Asks nvim to quit. With unsaved buffers nvim shows its own prompt, and the window
+    // stays. `stayed` runs if nvim carried on afterwards (the user cancelled the prompt).
+    func requestClose(stayed: (() -> Void)? = nil) {
+        guard view.nvim.isRunning else {
+            // No nvim behind this window: it died, or never started. Nothing to ask.
+            if let sheet = window.attachedSheet { window.endSheet(sheet) }
             close()
+            return
+        }
+        let now = CFAbsoluteTimeGetCurrent()
+        if unanswered && now - askedAt > 1.5 {
+            // The last request got no answer at all, not even to a ping. nvim is stuck.
+            offerForceClose()
+            stayed?()
+            return
+        }
+        askedAt = now
+        unanswered = true
+        view.nvim.notify("nvim_command", [.str("confirm qa")])
+        // nvim answers this one even while it waits at a prompt. Silence means it is stuck.
+        view.nvim.request("nvim_get_mode", []) { [weak self] _, _ in self?.unanswered = false }
+        // This one is answered only once nvim is back in its main loop, still running.
+        view.nvim.request("nvim_eval", [.str("1")]) { _, _ in stayed?() }
+    }
+
+    private func offerForceClose() {
+        if window.attachedSheet != nil { return }
+        ask("nvim is not responding", "Force Close ends it. Unsaved changes in this window will be lost.",
+            first: "Force Close", second: "Wait") { [weak self] force in
+            guard let self, force else { return }
+            self.view.nvim.forceKill()
+            self.close()
         }
     }
 
@@ -123,7 +152,7 @@ final class EditorController: NSObject, NSWindowDelegate {
         info += " Unsaved changes in this window may be lost."
         let tail = String(view.nvim.stderrTail.trimmingCharacters(in: .whitespacesAndNewlines).suffix(600))
         if !tail.isEmpty { info += "\n\n" + tail }
-        ask("nvim stopped unexpectedly", info, first: "Reopen") { [weak self] again in
+        ask("nvim stopped unexpectedly", info, first: "Reopen", second: "Close Window") { [weak self] again in
             if again { self?.restart() } else { self?.close() }
         }
     }
@@ -133,16 +162,16 @@ final class EditorController: NSObject, NSWindowDelegate {
             FileHandle.standardError.write("\(title): \(info)\n".data(using: .utf8)!)
             exit(1)
         }
-        ask(title, info, first: nil) { [weak self] _ in self?.close() }
+        ask(title, info, first: nil, second: "Close Window") { [weak self] _ in self?.close() }
     }
 
-    private func ask(_ title: String, _ info: String, first: String?, _ done: @escaping (Bool) -> Void) {
+    private func ask(_ title: String, _ info: String, first: String?, second: String, _ done: @escaping (Bool) -> Void) {
         let a = NSAlert()
         a.alertStyle = .warning
         a.messageText = title
         a.informativeText = info
         if let first { a.addButton(withTitle: first) }
-        a.addButton(withTitle: "Close Window")
+        a.addButton(withTitle: second)
         a.beginSheetModal(for: window) { r in done(first != nil && r == .alertFirstButtonReturn) }
     }
 
@@ -214,6 +243,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         if folders.count == 1 {
             // The `keel` command sends the current folder with the file: the file opens there.
             openFolder(folders[0], files: files, asTab: true)
+            return
+        }
+        if folders.isEmpty && files.isEmpty && controllers.isEmpty {
+            NSApp.terminate(nil)
             return
         }
         for f in folders { openFolder(f, files: [], asTab: true) }
@@ -292,18 +325,48 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     func remove(_ c: EditorController) {
         controllers.removeAll { $0 === c }
+        if quitting && !asking && controllers.isEmpty {
+            quitting = false
+            NSApp.reply(toApplicationShouldTerminate: true)
+        }
+    }
+
+    private func cancelQuit() {
+        if quitting && !asking {
+            quitting = false
+            NSApp.reply(toApplicationShouldTerminate: false)
+        }
     }
 
     // MARK: quitting
 
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { !opts.testMode }
 
-    // Cmd+Q asks every nvim to quit. Each window closes when its nvim agrees, and the
-    // app ends with the last one. A window with unsaved work stays and shows nvim's prompt.
+    private var quitting = false
+    private var asking = false
+    private var quitRound = 0
+
+    // Cmd+Q, logout and restart ask every nvim to quit. macOS waits for the answer:
+    // yes once every window has closed, no as soon as one nvim carries on (unsaved work
+    // and the user cancelled) or after three seconds with a prompt still open.
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
         if opts.testMode || controllers.isEmpty { return .terminateNow }
-        for c in controllers { c.requestClose() }
-        return .terminateCancel
+        if quitting { return .terminateLater }
+        quitting = true
+        asking = true
+        for c in Array(controllers) { c.requestClose(stayed: { [weak self] in self?.cancelQuit() }) }
+        asking = false
+        if controllers.isEmpty {
+            quitting = false
+            return .terminateNow
+        }
+        quitRound += 1
+        let round = quitRound
+        DispatchQueue.main.asyncAfter(deadline: .now() + 3) { [weak self] in
+            // Only the attempt that set this timer may be cancelled by it.
+            if self?.quitRound == round { self?.cancelQuit() }
+        }
+        return .terminateLater
     }
 
     // MARK: menu

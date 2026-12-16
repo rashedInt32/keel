@@ -31,7 +31,9 @@ final class Nvim {
         proc.terminationHandler = { [weak self] p in
             let status = p.terminationStatus
             let signaled = p.terminationReason == .uncaughtSignal
-            DispatchQueue.main.async { self?.onExit?(status, signaled) }
+            // A failing exit waits a moment, so the last stderr lines arrive before the report.
+            let wait = status == 0 && !signaled ? 0 : 0.15
+            DispatchQueue.main.asyncAfter(deadline: .now() + wait) { self?.onExit?(status, signaled) }
         }
         try proc.run()
         started = true
@@ -126,5 +128,16 @@ final class Nvim {
 
     var isRunning: Bool { started && proc.isRunning }
     var pid: Int32 { started ? proc.processIdentifier : 0 }
-    func kill() { if isRunning { proc.terminate() } }
+    // Asks nvim to stop, then makes sure of it. nvim handles SIGTERM on its event loop,
+    // so a blocked nvim would otherwise outlive its window.
+    func kill() {
+        guard isRunning else { return }
+        proc.terminate()
+        let p = proc
+        DispatchQueue.global().asyncAfter(deadline: .now() + 2) {
+            if p.isRunning { Darwin.kill(p.processIdentifier, SIGKILL) }
+        }
+    }
+
+    func forceKill() { if isRunning { Darwin.kill(proc.processIdentifier, SIGKILL) } }
 }
