@@ -1,8 +1,8 @@
 # Keel
 
-A native macOS window for Neovim. It adds pixel-smooth scrolling and nothing else.
-Keel is a shell: nvim draws everything inside the window, and every setting comes
-from the nvim config.
+A native macOS window for Neovim. It adds pixel-smooth scrolling, floats with real
+shape and shadow, and a few quiet motions. Keel is a shell: nvim draws everything
+inside the window, and every setting comes from the nvim config.
 
 Personal daily driver first. macOS only. Private until it has been the only nvim
 for two weeks.
@@ -27,9 +27,16 @@ for two weeks.
 
 - Closing a window asks nvim to quit (`:confirm qa`). Unsaved buffers get nvim's own prompt.
 - The app quits when its last window closes. Nothing runs while you are not editing.
-- Launched with nothing to open (Dock, hotkey), it reopens the last folder.
-- Keel restores no session. The nvim config does that.
+- Launched with nothing to open (Dock, Spotlight, a hotkey), the desk comes back: every
+  folder that was open at the last quit, in its window and tab, with the one that had
+  focus in front. With none remembered, the last folder. With no last folder, the picker.
+- Keel restores windows, not sessions. What each nvim shows is the config's business.
+- File > Open Recent and the Dock menu list the last ten folders.
+- A folder or file dropped on a window opens: files in that nvim, folders as a new tab.
+- The close button shows the unsaved dot while any buffer in the window has changes
+  not yet written.
 - Each folder remembers its window size and position.
+- The window resizes by the point, not by the cell. The grid keeps its top left corner.
 - The first launch may ask for access to the Documents folder. Shell startup files and
   local plugin folders often live there, and macOS holds the process until the answer.
   Say Allow once. `build.sh` signs with a keychain identity when one exists, so the
@@ -39,8 +46,9 @@ for two weeks.
 
 ## Settings: all in the nvim config
 
-Keel has no preferences and no config file. It stores two things: the last folder
-and window frames.
+Keel has no preferences and no config file. It stores recent folders, the folders open
+at the last quit, window frames and the last theme's two default colours, so a new
+window does not flash another theme.
 
 | Setting | Source |
 | --- | --- |
@@ -50,9 +58,11 @@ and window frames.
 | Scroll length | `vim.g.keel_scroll_ms`, default 200. |
 | Smooth scroll on or off | `vim.g.keel_smooth`, default true. |
 | Ligatures | `vim.g.keel_ligatures`, default true. |
+| Float fades and split dimming on or off | `vim.g.keel_fade`, default true. |
+| How far an inactive split fades | `vim.g.keel_dim`, 0 to 0.8, default 0.25. `false` turns it off. |
 
 - `vim.g.keel` is `true` before the config runs. Use it to guard Keel-only settings.
-- The three `vim.g.keel_*` values are read at startup and each time the window gets focus.
+- The `vim.g.keel_*` values are read at startup and each time the window gets focus.
 - nvim 0.12 ships a default `guifont` list. Without a `guifont` line the font is
   Menlo. Set `guifont` in the config.
 - Cell height is the font's natural line height plus `linespace`, rounded to whole
@@ -69,13 +79,21 @@ and window frames.
 - Accents and symbols come from input methods, dead keys that do not use Option,
   and the character picker (Ctrl+Cmd+Space).
 - Keel owns a fixed set of Cmd keys: Q quit, W close, O open folder, T new tab,
-  C copy (visual mode only), V paste, plus, minus and 0 for font size, backtick to
-  cycle windows, M minimise, H hide, Ctrl+Cmd+F full screen.
+  C copy (Visual and Select mode only), V paste, plus, minus and 0 for font size,
+  backtick to cycle windows, M minimise, H hide, Ctrl+Cmd+F full screen.
+- Cmd+S and File > Save send `<D-s>`. After the config runs, Keel maps `<D-s>` to
+  `:update` in each mode where the config left it unmapped.
 - Every other Cmd key goes to nvim as `<D-x>`.
 
 ## Motion
 
-- Only scrolling animates. The cursor jumps, floats appear at once, nothing blinks.
+- Scrolling glides. The cursor jumps and nothing blinks.
+- A float fades in over 0.12 s and settles the last 4 points. A closed float fades out
+  over 0.09 s.
+- With more than one split, the splits without the cursor fade toward the background
+  over 0.18 s, like inactive panes in Rex. Floats, the message area, the tab line and
+  the separators never fade. A float taking the cursor leaves the split under it lit.
+- `vim.g.keel_fade = false` turns the fades off. So does Reduce Motion in macOS.
 - The trackpad moves in whole lines. The spring smooths them.
 - A jump of a screen or more lands at once.
 - Every nvim window follows the same rule, floats included.
@@ -85,18 +103,24 @@ and window frames.
 
 - Opaque background from the colorscheme. No glass.
 - The title bar shows only the folder name, dimmed.
-- Floats keep a soft shadow. Nothing else is decorative.
+- A float drawn with a rounded or single box border takes that shape. Round corners are
+  cut round, the shadow follows the shape, and the half cells outside the line show
+  plain editor background, as in a terminal with a transparent border. A title or
+  footer on the border stays whole, like a tab on the edge.
+- `winblend` and `pumblend` work. A blended float's backgrounds let that share through;
+  its text stays solid. It casts a fainter shadow and has no plate.
+- Nothing else is decorative.
 
 ## Hard limits
 
 A milestone fails if one of these breaks. Measure with `tools/baseline.sh`.
 
-| What | Limit | Spike | Keel, 2026-12-05 |
-| --- | --- | --- | --- |
-| Idle app CPU, focused or not | 0.0%, no running timers | 0.0% | 0.0% |
-| Scroll at 30 lines/s, app CPU | at most 20% | 12 to 14% | 15.4% |
-| Scroll at 30 lines/s, total cost against nvim in Rex | at most 1.0x | 0.79x | about 0.83x |
-| Memory per window | at most 200 MB | 122 MB | 147 MB |
+| What | Limit | Spike | Keel, 2026-12-05 | Keel, 2026-12-16 |
+| --- | --- | --- | --- | --- |
+| Idle app CPU, focused or not | 0.0%, no running timers | 0.0% | 0.0% | 0.0%, nvim 0.0% |
+| Scroll at 30 lines/s, app CPU | at most 20% | 12 to 14% | 15.4% | 18.4 to 19.9% |
+| Scroll at 30 lines/s, total cost against nvim in Rex | at most 1.0x | 0.79x | about 0.83x | not measured |
+| Memory per window | at most 200 MB | 122 MB | 147 MB | 152 to 153 MB |
 
 Each number came from one run. Rerun three times before treating them as frozen.
 
@@ -109,6 +133,9 @@ What the Keel column leaves open:
   spinner shown while a Claude session works redraws about 9 times a second: nvim 7 to 9%,
   Keel 3.6 to 3.9%. That cost belongs to the plugin, and it stops when the spinner stops.
 - Idle with the full config and no spinner running is not measured yet.
+- On 2026-12-16 the machine was busier. The build from before the floats work scrolled
+  at 19.6 to 20.7% in the same sitting, against 18.4 to 19.9% for this one. Both sit
+  near the limit that day; the 15.4% figure was a quieter machine.
 
 ## Design
 
@@ -118,6 +145,14 @@ What the Keel column leaves open:
 - On a scroll the row container shifts, and a critically damped spring slides it
   back. The display link runs only while something moves.
 - Box, block and powerline glyphs are drawn by hand so they always fill the cell.
+  Rounded corners are true quarter circles, so a float's cut can match them.
+- A float has a plate, a shadow layer, the grid and a dim layer, in that order. The
+  grid is masked to the border's shape; the plate fills the cut-away edge with the
+  editor background.
+- Floats are drawn edge to edge, never trimmed. A blended row is a bitmap with alpha.
+- Keel runs one fixed Lua script in nvim before the config. It reports the unsaved
+  state through `rpcnotify` from `SafeState` and the buffer write and delete events,
+  checked at once and never scheduled, so an idle nvim stays idle.
 
 ## Safety
 
@@ -132,8 +167,12 @@ Trust boundaries and what guards them:
   with a fixed command and reads `env -0` between two marks. The result stays in
   memory. It is never logged and never written to disk. Ten second limit, then the
   shell is killed and a fallback PATH is used.
-- **Stored state** is the last folder and window frames. The last folder is
-  validated again when read.
+- **Stored state** is recent folders, open folders, window frames and two colours.
+  Another process can write the defaults file. Every folder is validated again when
+  read, the lists are capped at 10 and 32, and colours are clamped. The self-test
+  feeds the store hostile values in a scratch suite.
+- **Drag and drop** comes from any app. Only file URLs pass, at most 32, each through
+  `validateOpenURL`, the same as an open event.
 - **nvim's RPC stream.** Grid sizes are capped. Out-of-range rows and regions are
   ignored. msgpack lengths cannot reserve more memory than the bytes present.
 - No network. No URL scheme. No listening socket.
@@ -141,10 +180,9 @@ Trust boundaries and what guards them:
 ## Not in v1
 
 No inline images. No remote or ssh nvim. No Lua API beyond `vim.g.keel` and the
-three tunables. No session restore. No `$EDITOR` mode. No auto-update. No
+`vim.g.keel_*` tunables. No session restore. No `$EDITOR` mode. No auto-update. No
 notarisation; local build only. No other platforms. No horizontal trackpad
-scroll. A window dragged to a display with a different pixel scale keeps its old
-scale until reopened.
+scroll.
 
 ## Done
 
