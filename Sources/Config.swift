@@ -88,9 +88,14 @@ func validateOpenURL(_ url: URL) -> OpenTarget? {
     free(c)
     guard p.hasPrefix("/"), p.utf8.count < 4096,
           !p.unicodeScalars.contains(where: { $0.value < 0x20 || $0.value == 0x7f }) else { return nil }
-    var isDir: ObjCBool = false
-    guard FileManager.default.fileExists(atPath: p, isDirectory: &isDir) else { return nil }
-    return isDir.boolValue ? .folder(p) : .file(p)
+    // Folders and regular files only. A FIFO or a device would hang nvim in open(2).
+    var st = stat()
+    guard stat(p, &st) == 0 else { return nil }
+    switch st.st_mode & S_IFMT {
+    case S_IFDIR: return .folder(p)
+    case S_IFREG: return .file(p)
+    default: return nil
+    }
 }
 
 // MARK: shell environment

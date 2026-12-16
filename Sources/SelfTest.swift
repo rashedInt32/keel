@@ -100,6 +100,12 @@ func selfTest() -> Bool {
     if case .folder? = validateOpenURL(URL(fileURLWithPath: "/usr/bin")) {} else { check("folder kind", false) }
     if case .file? = validateOpenURL(URL(fileURLWithPath: "/bin/sh")) {} else { check("file kind", false) }
     check("missing path is refused", validateOpenURL(URL(fileURLWithPath: "/no/such/place-keel")) == nil)
+    check("a device is not a file", validateOpenURL(URL(fileURLWithPath: "/dev/null")) == nil)
+    let fifo = tmp + "keel-selftest-fifo"
+    unlink(fifo)
+    mkfifo(fifo, 0o600)
+    check("a FIFO is not a file", validateOpenURL(URL(fileURLWithPath: fifo)) == nil)
+    unlink(fifo)
     check("web url is refused", validateOpenURL(URL(string: "https://example.com/x")!) == nil)
     check("dot segments are resolved", validateOpenURL(URL(fileURLWithPath: "/usr/bin/../bin")) == .folder("/usr/bin"))
     check("symlinks are resolved", validateOpenURL(URL(fileURLWithPath: "/tmp")) == .folder("/private/tmp"))
