@@ -219,6 +219,23 @@ if gr is not None and fl is not None:
     check("grow: both floats still there", sum(g["kind"] == "float" and not g["hidden"] for g in gr["grids"]) == 2)
     hangs("grow", gr)
 
+def output(name):
+    try:
+        with open(f"{out}/{name}.out") as f:
+            return f.read()
+    except OSError:
+        return ""
+
+
+cw = dump("closewait")
+if cw is not None:
+    check("closewait: nvim shows its save prompt", "Save changes" in text(cw), text(cw)[-200:])
+    check("closewait: a prompt still open does not count as staying", "stayed" not in output("closewait"))
+cc = dump("closecancel")
+if cc is not None:
+    check("closecancel: Cancel at the prompt counts as staying", "stayed" in output("closecancel"))
+    check("closecancel: the edit is still there", cc["edited"] or "ine 001" in text(cc), text(cc)[:80])
+
 rs = dump("rescale")
 if rs and d:
     check("rescale: a display change redraws at the new density", rs["scale"] == 1 and rs["rows_drawn"] > 0, str(rs["scale"]))

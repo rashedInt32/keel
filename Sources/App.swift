@@ -119,11 +119,23 @@ final class EditorController: NSObject, NSWindowDelegate {
         view.nvim.notify("nvim_command", [.str("confirm qa")])
         // nvim answers this one even while it waits at a prompt. Silence means it is stuck.
         view.nvim.request("nvim_get_mode", []) { [weak self] _, _ in self?.unanswered = false }
-        // This one is answered once nvim is back in its main loop. It is also answered by an
-        // nvim on its way out, while its exit autocmds wait on something (an LSP shutdown).
-        // v:exiting tells the two apart: it stays null only if nvim carries on.
-        view.nvim.request("nvim_eval", [.str("v:exiting")]) { err, res in
-            if case .null = err, case .null = res { stayed?() }
+        if let stayed { askStayed(stayed) }
+    }
+
+    // Whether nvim carried on after a close request. nvim answers this at its own save
+    // prompt too, and on its way out while exit autocmds wait (an LSP shutdown).
+    // v:exiting is set only on the way out. A mode starting with "r" is a prompt not yet
+    // answered, so the question is asked again until the user answers it.
+    private func askStayed(_ stayed: @escaping () -> Void) {
+        let lua = "return { vim.v.exiting, vim.api.nvim_get_mode().mode }"
+        view.nvim.request("nvim_exec_lua", [.str(lua), .array([])]) { [weak self] err, res in
+            guard let self, !self.gone, case .null = err, case .array(let a) = res, a.count == 2,
+                  case .null = a[0] else { return }
+            if case .str(let mode) = a[1], mode.hasPrefix("r") {
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) { [weak self] in self?.askStayed(stayed) }
+                return
+            }
+            stayed()
         }
     }
 
@@ -662,6 +674,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 case "paste": c.view.paste(nil)
                 case "save": c.view.saveBuffer(nil)
                 case "scale1": c.view.setScale(1)  // as if dragged to a non-Retina display
+                case "close":  // as a quit asks each window: prints "stayed" once nvim carries on
+                    c.requestClose(stayed: { print("stayed"); fflush(stdout) })
                 case "grow":  // 41 pt taller: rows and a part of one, as a drag leaves it
                     if let v = c.window.contentView { c.window.setContentSize(NSSize(width: v.frame.width, height: v.frame.height + 41)) }
                 default: FileHandle.standardError.write("unknown action \(name)\n".data(using: .utf8)!)

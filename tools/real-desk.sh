@@ -6,7 +6,8 @@
 #   1. a seeded desk comes back as windows of tabs; a hostile entry is dropped
 #   2. Cmd+Q, then a save prompt answered after the three second fallback: the desk
 #      must still hold every window that was open when the quit began
-#   3. Cmd+Q, Cancel at the prompt: the app stays; a second Cmd+Q, No: the app ends
+#   3. Cmd+Q, Cancel at the prompt: the app stays with that window, the desk keeps all
+#      three; a second Cmd+Q, No: the app ends
 P=$(cd "$(dirname "$0")/.." && pwd)
 APP="$P/build/Keel.app"
 D=/tmp/keel-debug
@@ -15,14 +16,15 @@ DOM=io.github.rashedint32.keel
 BACKUP=$(mktemp /tmp/keel-defaults.XXXXXX)
 pgrep -x Keel >/dev/null && { echo "Keel is running; quit it first"; exit 1; }
 defaults export $DOM "$BACKUP" || exit 1
-trap 'pkill -x Keel 2>/dev/null; defaults import $DOM "$BACKUP"; rm -f "$BACKUP"' EXIT
+# import only adds and overwrites keys, so the domain is cleared first: keys a run added go.
+trap 'pkill -x Keel 2>/dev/null; sleep 0.5; defaults delete $DOM 2>/dev/null; defaults import $DOM "$BACKUP"; rm -f "$BACKUP"' EXIT
 trap '' USR1 USR2
 rm -rf $D $W
 mkdir -p $D $W/projA $W/projB $W/projC
 echo "gamma" > $W/projC/c.txt
 
 launch() {
-  open -g --env KEEL_DEBUG=$D -a "$APP"
+  open -g --stderr $D/err.txt --env KEEL_DEBUG=$D -a "$APP"
   for _ in $(seq 1 100); do pgrep -x Keel >/dev/null && break; sleep 0.05; done
   sleep 6
 }
@@ -64,7 +66,8 @@ S=$(socket $W/projC)
 nvim --server "$S" --remote-send ':e c.txt<CR>ix<Esc>'; sleep 1
 kill -USR2 $(pgrep -x Keel); sleep 1.5
 nvim --server "$S" --remote-send 'c'; sleep 1.5
-echo "3 cancel: running=$(running) desk=$(desk)   (want yes, all three)"
+# Windows with nothing unsaved closed at once; the desk still holds them for next time.
+echo "3 cancel: running=$(running) desk=$(desk) stored=$(stored)   (want yes, projC:1, ((projA,projB),(projC)))"
 kill -USR2 $(pgrep -x Keel); sleep 1.5
 nvim --server "$S" --remote-send 'n'
 for _ in $(seq 1 60); do pgrep -x Keel >/dev/null || break; sleep 0.1; done

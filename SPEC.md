@@ -27,6 +27,9 @@ for two weeks.
 
 - Closing a window asks nvim to quit (`:confirm qa`). Unsaved buffers get nvim's own prompt.
 - The app quits when its last window closes. Nothing runs while you are not editing.
+- Cmd+Q asks every window. A save prompt may stay open as long as you like: the quit
+  waits three seconds for it, then lets macOS go on. Answering later still closes the
+  window, and the desk keeps every folder that was open when the quit began.
 - Launched with nothing to open (Dock, Spotlight, a hotkey), the desk comes back: every
   folder that was open at the last quit, in its window and tab, with the one that had
   focus in front. With none remembered, the last folder. With no last folder, the picker.
