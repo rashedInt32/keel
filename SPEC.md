@@ -4,8 +4,8 @@ A native macOS window for Neovim. It adds pixel-smooth scrolling, floats with re
 shape and shadow, and a few quiet motions. Keel is a shell: nvim draws everything
 inside the window, and every setting comes from the nvim config.
 
-Personal daily driver first. macOS only. Private until it has been the only nvim
-for two weeks.
+Personal daily driver first. macOS only. The source is public since 2026-12-29. The
+trial under "Done" still decides whether Keel is finished.
 
 ## What it is
 
