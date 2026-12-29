@@ -10,6 +10,8 @@ for two weeks.
 ## What it is
 
 - One app, `Keel.app`. Each window owns one `nvim --embed` and one project folder.
+- Written in Blood, all of it: no C, Objective-C or Swift file. It calls the system
+  frameworks directly.
 - Projects open as native macOS window tabs. There is no custom tab bar.
 - Native chrome stops at the window, the title bar and the tabs. No native sidebar,
   palette or completion.
@@ -137,12 +139,14 @@ window does not flash another theme.
 
 A milestone fails if one of these breaks. Measure with `tools/baseline.sh`.
 
-| What | Limit | Spike | Keel, 2026-12-05 | Keel, 2026-12-16 |
-| --- | --- | --- | --- | --- |
-| Idle app CPU, focused or not | 0.0%, no running timers | 0.0% | 0.0% | 0.0%, nvim 0.0% |
-| Scroll at 30 lines/s, app CPU | at most 20% | 12 to 14% | 15.4% | 18.4 to 19.9% |
-| Scroll at 30 lines/s, total cost against nvim in Rex | at most 1.0x | 0.79x | about 0.83x | not measured |
-| Memory per window | at most 200 MB | 122 MB | 147 MB | 152 to 153 MB |
+| What | Limit | Spike | Keel, 2026-12-05 | Keel, 2026-12-16 | Keel in Blood, 2026-12-29 |
+| --- | --- | --- | --- | --- | --- |
+| Idle app CPU, focused or not | 0.0%, no running timers | 0.0% | 0.0% | 0.0%, nvim 0.0% | 0.0%, nvim 0.0% |
+| Scroll at 30 lines/s, app CPU | at most 20% | 12 to 14% | 15.4% | 18.4 to 19.9% | 18.4 to 22.0% |
+| Scroll at 30 lines/s, total cost against nvim in Rex | at most 1.0x | 0.79x | about 0.83x | not measured | not measured |
+| Memory per window | at most 200 MB | 122 MB | 147 MB | 152 to 153 MB | 103 to 105 MB |
+
+The columns before the last are the Swift versions of Keel.
 
 Each number came from one run. Rerun three times before treating them as frozen.
 
@@ -158,6 +162,10 @@ What the Keel column leaves open:
 - On 2026-12-16 the machine was busier. The build from before the floats work scrolled
   at 19.6 to 20.7% in the same sitting, against 18.4 to 19.9% for this one. Both sit
   near the limit that day; the 15.4% figure was a quieter machine.
+- On 2026-12-29 the last Swift build and the Blood build ran in turns, twice each way.
+  Started from a terminal: Swift 20.5 to 20.7%, Blood 18.4 to 19.5%. Started by macOS:
+  Swift 20.7 to 22.0%, Blood 21.5 to 22.0%. So the two cost the same, and both are over
+  the limit when macOS starts them on this machine. Memory was 118 to 120 MB for Swift.
 - Glass is not measured against these limits. In one sitting, a flush while scrolling
   took 1.76 ms on average with glass and 1.70 ms without (3 runs each, headless). The
   extra work of see-through rows and blur falls on the window server, and that is not
@@ -165,6 +173,13 @@ What the Keel column leaves open:
 
 ## Design
 
+- All state is one value, the `App`, in one box. Every callback from macOS becomes an
+  event. A handler takes the app out of its box, changes it and puts it back. AppKit
+  often calls back while a handler runs; that event waits and is handled right after.
+- What would start a nested event loop (a file panel, a quit, a menu's key) never runs
+  inside a handler. The handler leaves an effect, carried out once the app is back.
+- One thread. Pipes, timers and process exits arrive as dispatch sources on the main
+  queue, and no read or write waits.
 - `nvim --embed` with `ext_linegrid` and `ext_multigrid`.
 - Each grid row is drawn once by CoreText into an opaque bitmap and held in a layer,
   keyed by a virtual line number. Rows are reused by content hash.
@@ -200,7 +215,7 @@ What the Keel column leaves open:
 
 Trust boundaries and what guards them:
 
-- **Open events** can come from any app. `validateOpenURL` accepts only local paths
+- **Open events** can come from any app. `validate_path` accepts only local paths
   that exist, resolves them with `realpath`, and refuses control characters. A folder
   becomes a working directory. A file becomes one structured `nvim_cmd` argument, or
   one process argument. Paths never become part of a command string or a shell line.
@@ -211,12 +226,12 @@ Trust boundaries and what guards them:
   shell is killed and a fallback PATH is used.
 - **Stored state** is recent folders, open folders, window frames and two colours.
   Another process can write the defaults file. Every folder is validated again when
-  read, the lists are capped at 10 and 32, and colours are clamped. The self-test
-  feeds the store hostile values in a scratch suite.
+  read, the lists are capped at 10 and 32, and colours are clamped. The unit tests
+  feed the store hostile values in a scratch suite.
 - Menus show stored recent folders without touching the disk, so a folder on a share
   that has gone away cannot hang them. A click checks the folder first.
 - **Drag and drop** comes from any app. Only file URLs pass, at most 32, each through
-  `validateOpenURL`, the same as an open event.
+  `validate_path`, the same as an open event.
 - **nvim's RPC stream.** Grid sizes are capped. Out-of-range rows and regions are
   ignored. msgpack lengths cannot reserve more memory than the bytes present.
 - No network. No URL scheme. No listening socket.
@@ -239,9 +254,11 @@ Keel is the only nvim for five working days.
 
 ## Build and test
 
+- Needs Blood 0.0.25, the version `package.blood` pins, and Apple's command line tools.
 - `sh build.sh` builds `build/Keel.app`.
 - `sh build.sh install` installs `~/Applications/Keel.app` and `~/.local/bin/keel`.
-- `tests/run.sh` builds, runs the self-test, then the headless snapshot cases. No
+- `blood test` runs the unit tests alone. `blood check` and `blood lint` come back clean.
+- `tests/run.sh` builds, runs the unit tests, then the headless snapshot cases. No
   window shows. `UPDATE=1 tests/run.sh` rewrites the golden pixel hashes; look at
   the PNGs in `/tmp/keel-tests` first.
 - Keyboard feel, input methods, trackpad and the real window chrome are checked by

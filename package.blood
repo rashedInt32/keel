@@ -1,0 +1,15 @@
+/// Keel: a native macOS window for Neovim. See SPEC.md.
+Package {
+    name: "keel"
+    version: "1.0.0"
+    entry: "keel.main"
+    src: "src"
+    toolchain: "0.0.25" // Blood changes between releases until 1.0
+    deps: [Dep { name: "msgpack", source: .Blood, caps: [] }]
+    ffi: Ffi {
+        symbols: ["*", "@indirect"]
+        macos: Link {
+            frameworks: ["AppKit", "QuartzCore", "CoreText", "CoreGraphics", "ImageIO"]
+        }
+    }
+}

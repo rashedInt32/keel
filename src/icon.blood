@@ -1,0 +1,88 @@
+/// `build.sh icon`: draws the app icon into an .iconset folder. A dark tile with a hull, its
+/// deck line and the keel below it.
+namespace keel.icon
+
+priv extern service Draw {
+    fn create_gradient(space: keel.Obj, colors: keel.Obj, @ptr stops: [f64]) -> keel.Obj = "CGGradientCreateWithColors"
+    fn gradient(ctx: keel.Obj, g: keel.Obj, move from: keel.Point, move to: keel.Point, options: u32) = "CGContextDrawLinearGradient"
+    fn add_path(ctx: keel.Obj, p: keel.Obj) = "CGContextAddPath"
+    fn clip(ctx: keel.Obj) = "CGContextClip"
+    fn outline(ctx: keel.Obj) = "CGContextReplacePathWithStrokedPath"
+    fn round_caps(ctx: keel.Obj, v: i32) = "CGContextSetLineCap"
+    fn round_joins(ctx: keel.Obj, v: i32) = "CGContextSetLineJoin"
+    fn move_to(p: keel.Obj, m: Option<std.ffi.Ptr<keel.Affine>>, x: f64, y: f64) = "CGPathMoveToPoint"
+    fn line_to(p: keel.Obj, m: Option<std.ffi.Ptr<keel.Affine>>, x: f64, y: f64) = "CGPathAddLineToPoint"
+    fn curve_to(p: keel.Obj, m: Option<std.ffi.Ptr<keel.Affine>>, ax: f64, ay: f64, bx: f64, by: f64, x: f64, y: f64) = "CGPathAddCurveToPoint"
+}
+
+priv fn fade(space: keel.Obj, ctx: keel.Obj, colors: [i64], from: keel.Point, to: keel.Point) needs { keel.Mac, Draw } {
+    let list = keel.ns_array([])
+    for c in colors {
+        let color = keel.Cg.create_color(space, [
+            keel.channel(c, 16) / 255.0, keel.channel(c, 8) / 255.0, keel.channel(c, 0) / 255.0, 1.0,
+        ])
+        keel.Ns.array_add(list, color)
+        keel.Rt.release(color)
+    }
+    let g = Draw.create_gradient(space, list, [0.0, 1.0])
+    Draw.gradient(ctx, g, from, to, 0)
+    keel.Rt.release(g)
+}
+
+priv fn hull() -> keel.Obj needs { keel.Mac, Draw } {
+    let p = keel.Cg.create_path()
+    Draw.move_to(p, .None, 286.0, 646.0)
+    Draw.line_to(p, .None, 738.0, 646.0)
+    Draw.move_to(p, .None, 286.0, 646.0)
+    Draw.curve_to(p, .None, 296.0, 520.0, 396.0, 432.0, 512.0, 432.0)
+    Draw.curve_to(p, .None, 628.0, 432.0, 728.0, 520.0, 738.0, 646.0)
+    Draw.move_to(p, .None, 512.0, 432.0)
+    Draw.line_to(p, .None, 512.0, 292.0)
+    p
+}
+
+/// One square picture, `px` wide. False when it could not be written.
+priv fn draw(px: u64, path: str) -> bool needs { keel.Mac, Draw } {
+    let space = keel.Cg.create_space(keel.ns("kCGColorSpaceSRGB"))
+    let premultiplied_last: u32 = 1
+    let .Some(ctx) = keel.Cg.create_bitmap(.None, px, px, 8, 0, space, premultiplied_last) else { return false }
+    let s = px.to_f64() / 1024.0
+    keel.Cg.scale(ctx, s, s)
+    keel.Cg.save(ctx)
+    Draw.add_path(ctx, keel.Rt.autorelease(keel.Cg.create_round_path(keel.Rect.new(100.0, 100.0, 824.0, 824.0), 186.0, 186.0, .None)))
+    Draw.clip(ctx)
+    fade(space, ctx, [0x16283f, 0x040b15], keel.Point { x: 512.0, y: 924.0 }, keel.Point { x: 512.0, y: 100.0 })
+    keel.Cg.restore(ctx)
+    keel.Cg.set_line_width(ctx, 48.0)
+    Draw.round_caps(ctx, 1)
+    Draw.round_joins(ctx, 1)
+    Draw.add_path(ctx, keel.Rt.autorelease(hull()))
+    Draw.outline(ctx)
+    Draw.clip(ctx)
+    fade(space, ctx, [0xbf82ff, 0xaef455], keel.Point { x: 262.0, y: 512.0 }, keel.Point { x: 762.0, y: 512.0 })
+    let .Some(image) = keel.Cg.create_image(ctx) else { return false }
+    let url = keel.Ns.file_url(keel.Ns.url_cls(), keel.ns(path))
+    let .Some(out) = keel.Cg.create_destination(url, keel.ns("public.png"), 1, .None) else { return false }
+    keel.Cg.destination_add(out, image, .None)
+    keel.Cg.destination_finish(out)
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, keel.Mac, Draw } {
+        let args = std.os.args()
+        if args.len() != 1 {
+            keel.note("usage: mkicon OUTDIR")
+            return 2
+        }
+        for base in [16u64, 32, 128, 256, 512] {
+            for retina in [false, true] {
+                let name = if retina { "icon_${base}x${base}@2x.png" } else { "icon_${base}x${base}.png" }
+                if !draw(if retina { base * 2 } else { base }, "${args[0]}/$name") {
+                    keel.note("cannot write $name")
+                    return 1
+                }
+            }
+        }
+        0
+    }
+}

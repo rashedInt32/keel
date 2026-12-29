@@ -1,0 +1,298 @@
+/// The editor on screen: one flush, the cursor, composed text, and the few motions.
+namespace keel
+
+pub fn Editor.view_of_grid(e: Editor, id: i64) -> Option<u64> { e.views.find_index { v => v.id == id } }
+
+/// nvim finished a round of drawing. Show it.
+pub fn Editor.flush(mut e: Editor) needs { Mac, std.Unsafe } {
+    let from = Ca.now()
+    if e.model.options_dirty {
+        e.model.options_dirty = false
+        e.apply_options()
+    }
+    let drawn = e.raster.count
+    let touched = false
+    for g in e.model.grids { touched = touched || g.touched }
+    let changed = touched || !e.model.removed.is_empty() || e.model.bg != e.last_bg
+    begin_quiet()
+    if changed { e.flush_grids() }
+    // With no grid change (a cursor move, or nothing at all) this is all there is to do.
+    e.update_cursor()
+    e.update_dim()
+    e.arrange_floats()
+    end_quiet()
+    if e.setup.stats && changed {
+        e.flushes.push(FlushTime { at: from - e.started, ms: (Ca.now() - from) * 1000.0, rows: e.raster.count - drawn })
+    }
+}
+
+priv fn Editor.flush_grids(mut e: Editor) needs { Mac, std.Unsafe } {
+    if e.model.bg != e.last_bg {
+        e.last_bg = e.model.bg
+        e.apply_glass()
+        e.follow_theme()
+        e.layout_title()
+        if !e.setup.test_mode { e.memory.set_colors(Colors { bg: e.model.bg, fg: e.model.fg }) }
+    }
+    let animate = e.motion()
+    for id in move std.mem.take(mut e.model.removed) { e.retire(id, animate) }
+    for gi in 0..e.model.grids.len() {
+        if !e.model.grids[gi].touched { continue }
+        e.model.grids[gi].touched = false
+        let id = e.model.grids[gi].id
+        let hidden = e.model.grids[gi].hidden
+        if e.model.grids[gi].kind == .None {
+            e.retire(id, animate)
+            e.model.grids[gi].full = true
+            e.model.grids[gi].scroll = 0
+            continue
+        }
+        let appears = !hidden
+        let vi = match e.view_of_grid(id) {
+            .Some(i) => {
+                appears = !hidden && Ca.is_hidden(e.views[i].wrapper)
+                i
+            }
+            .None => {
+                let v = GridView.new(e.kit, id)
+                Ca.add(e.layer, v.wrapper)
+                e.views.push(move v)
+                e.views.len() - 1
+            }
+        }
+        if e.views[vi].sync(mut e.model, gi, mut e.raster, e.smooth) { e.start_ticker() }
+        e.place(vi, gi)
+        if appears && e.views[vi].is_float && animate { fade_in(e.views[vi].wrapper) }
+    }
+    // A row more or less moves the top of every grid, including the ones nvim left alone.
+    if e.drawn_rows() != e.placed_rows {
+        e.placed_rows = e.drawn_rows()
+        e.place_all()
+    }
+}
+
+/// Window buttons and the tab bar follow the colorscheme: dark on dark, light on light.
+priv fn Editor.follow_theme(e: Editor) needs { Mac } {
+    let .Some(w) = Vw.window(e.view) else { return }
+    let b = e.model.bg
+    let light = (0.299 * channel(b, 16) + 0.587 * channel(b, 8) + 0.114 * channel(b, 0)) / 255.0
+    Ak.set_appearance(w, Ak.appearance(Ak.appearance_cls(), if light < 0.5 { e.kit.dark } else { e.kit.light }))
+}
+
+// MARK: the cursor
+
+pub fn Editor.update_cursor(mut e: Editor) needs { Mac } {
+    let row = e.model.cur_row
+    let col = e.model.cur_col
+    let at = (e.model.find(e.model.cur_grid), e.view_of_grid(e.model.cur_grid))
+    let shown = !e.model.busy && row >= 0 && col >= 0
+    if at.0 is .Some(gi) && at.1 is .Some(vi) && shown {
+        if row < e.model.grids[gi].rows && col < e.model.grids[gi].cols {
+            e.draw_cursor(gi, vi, row, col)
+            return
+        }
+    }
+    if !Ca.is_hidden(e.cursor) { Ca.set_hidden(e.cursor, true) }
+    e.cursor_key = .None
+}
+
+priv fn Editor.draw_cursor(mut e: Editor, gi: u64, vi: u64, row: i64, col: i64) needs { Mac } {
+    if Ca.is_hidden(e.cursor) { Ca.set_hidden(e.cursor, false) }
+    let mode = if e.model.mode_at >= 0 && e.model.mode_at < e.model.modes.len().to_i64() {
+        e.model.modes[e.model.mode_at.to_u64()]
+    } else { Mode {} }
+    let share = if mode.percent <= 0 { 1.0 } else { mode.percent.to_f64() / 100.0 }
+    let bg = e.model.fg
+    let fg = e.model.bg
+    if mode.attr > 0 && e.model.hls.contains(mode.attr.to_u32()) {
+        let h = e.model.hl(mode.attr.to_u32())
+        fg = if h.fg >= 0 { h.fg } else { e.model.bg }
+        bg = if h.bg >= 0 { h.bg } else { e.model.fg }
+        if h.reverse { std.mem.swap(mut fg, mut bg) }
+    }
+    let ch = e.raster.cell_h
+    let rows = e.model.grids[gi].rows
+    let v = (e.views[vi].top, e.views[vi].inner, e.views[vi].base)
+    let scrolls = row >= v.0 && row < v.0 + v.1
+    let parent = if scrolls { e.views[vi].content } else { e.views[vi].root }
+    let y = if scrolls { -(v.2 + (row - v.0) + 1).to_f64() * ch } else { (rows - 1 - row).to_f64() * ch }
+    let x = col.to_f64() * e.raster.cell_w
+    let cell = e.model.grids[gi].at(row, col)
+    let wide = col + 1 < e.model.grids[gi].cols && e.model.grids[gi].at(row, col + 1).text == EMPTY
+    let w = e.raster.cell_w * (if wide { 2.0 } else { 1.0 })
+    // Rows added after the cursor would cover it where only the layer order counts (snapshots);
+    // on screen its zPosition already keeps it on top.
+    let top_layer: Option<Obj> = match Ca.sublayers(parent) {
+        .Some(list) => Ca.last(list)
+        .None => .None
+    }
+    if top_layer != .Some(e.cursor) { Ca.add(parent, e.cursor) }
+    // The same cell in view coordinates, for the input method's candidate window.
+    let o = Ca.frame(e.views[vi].wrapper)
+    e.cursor_rect = Rect.new(o.x + x, o.y + (rows - 1 - row).to_f64() * ch, w, ch)
+    // nvim redraws now and then with nothing changed. An unchanged cursor must cost nothing: no
+    // new image, no layer change, so nothing for the compositor to do.
+    let key = CursorKey {
+        grid: e.model.cur_grid, scrolls, x, y, shape: mode.shape, share, fg, bg, wide, cell, epoch: e.model.epoch,
+        w: e.raster.cell_w, h: ch,
+    }
+    if e.cursor_key is .Some(old) {
+        if old == key { return }
+    }
+    e.cursor_key = .Some(move key)
+    match mode.shape {
+        .Vertical => {
+            Ca.set_contents(e.cursor, .None)
+            Ca.set_bg(e.cursor, .Some(e.raster.color(bg)))
+            Ca.set_frame(e.cursor, Rect.new(x, y, (e.raster.cell_w * share).round().max(1.0), ch))
+        }
+        .Horizontal => {
+            Ca.set_contents(e.cursor, .None)
+            Ca.set_bg(e.cursor, .Some(e.raster.color(bg)))
+            Ca.set_frame(e.cursor, Rect.new(x, y, w, (ch * share).round().max(1.0)))
+        }
+        .Block => {
+            Ca.set_bg(e.cursor, .None)
+            let image = e.raster.create_cursor(e.model, cell, wide, fg, bg)
+            Ca.set_contents(e.cursor, image)
+            if image is .Some(i) { Rt.release(i) }
+            Ca.set_scale(e.cursor, e.raster.scale)
+            Ca.set_frame(e.cursor, Rect.new(x, y, w, ch))
+        }
+    }
+    if !e.marked.is_empty() { e.show_marked() }
+}
+
+/// Text an input method is still composing, drawn at the cursor.
+pub fn Editor.show_marked(mut e: Editor) needs { Mac } {
+    if e.marked.is_empty() {
+        Ca.set_hidden(e.marked_layer, true)
+        return
+    }
+    let attrs = Ns.dict(Ns.mut_dict_cls())
+    Ns.dict_set(attrs, e.raster.fonts[0], e.kit.attr_font)
+    let color = Ak.color_of(Ak.color_cls(), e.raster.color(e.model.fg)) ?? Ak.white_color(Ak.color_cls())
+    Ns.dict_set(attrs, color, e.kit.attr_color)
+    Ns.dict_set(attrs, Ns.number(Ns.number_cls(), 1), e.kit.attr_underline)
+    let text = Rt.autorelease(Ns.new_attributed(Ns.alloc(Ns.attributed_cls()), ns(e.marked), attrs))
+    begin_quiet()
+    Ca.set_string(e.marked_layer, text)
+    Ca.set_bg(e.marked_layer, .Some(e.raster.color(e.model.bg)))
+    Ca.set_frame(e.marked_layer, Rect.new(e.cursor_rect.x, e.cursor_rect.y, Ns.attributed_size(text).w.ceil() + 2.0, e.raster.cell_h))
+    Ca.set_hidden(e.marked_layer, false)
+    end_quiet()
+}
+
+// MARK: little motions
+
+/// Floats fading and splits dimming. Off with vim.g.keel_fade = false, and whenever macOS is set
+/// to reduce motion.
+priv fn Editor.motion(e: Editor) -> bool needs { Mac } { e.fade && !Ak.reduce_motion(Ak.workspace(Ak.workspace_cls())) }
+
+priv fn slide(key: str, from: f64, to: f64, seconds: f64, curve: str) -> Obj needs { Mac } {
+    let a = Ca.basic(Ca.basic_cls(), ns(key))
+    Ca.set_from(a, Ns.number_f(Ns.number_cls(), from))
+    Ca.set_to(a, Ns.number_f(Ns.number_cls(), to))
+    Ca.set_duration(a, seconds)
+    Ca.set_timing(a, Ca.timing(Ca.timing_cls(), ns(curve)))
+    a
+}
+
+/// A float settles in: it fades up and drops the last few points into place.
+priv fn fade_in(l: Obj) needs { Mac } {
+    let g = Ca.group(Ca.group_cls())
+    Ca.set_animations(g, ns_array([slide("opacity", 0.0, 1.0, 0.12, "linear"), slide("transform.translation.y", 4.0, 0.0, 0.12, "linear")]))
+    Ca.set_duration(g, 0.12)
+    Ca.set_timing(g, Ca.timing(Ca.timing_cls(), ns("easeOut")))
+    Ca.animate(l, g, ns("appear"))
+}
+
+/// A closed float fades out instead of vanishing. It is no longer nvim's, so nothing draws into
+/// it while it goes.
+priv fn Editor.retire(mut e: Editor, id: i64, animate: bool) needs { Mac } {
+    let i = e.view_of_grid(id) ?? return
+    let .Some(v) = (try e.views.remove(i)).ok() else { return }
+    let w = v.wrapper
+    if animate && v.is_float && !Ca.is_hidden(w) {
+        Ca.animate(w, slide("opacity", shown_opacity(w), 0.0, 0.09, "easeIn"), ns("leave"))
+        Ca.set_opacity(w, 0.0)
+        later(0.4, Event.Discard { layer: retained(w) })
+    } else {
+        Ca.remove(w)
+    }
+    v.free()
+}
+
+/// The opacity on screen right now, mid-animation included.
+priv fn shown_opacity(l: Obj) -> f64 needs { Mac } { Ca.opacity(Ca.presentation(l) ?? l).to_f64() }
+
+/// Like inactive panes in Rex: with more than one split, the ones without the cursor fade toward
+/// the background. Floats, the message area and grid 1 (tab line and separators) never fade. A
+/// float taking the cursor leaves the split under it as it is.
+pub fn Editor.update_dim(mut e: Editor) needs { Mac } {
+    let splits: u64 = 0
+    for g in e.model.grids {
+        if g.id == 1 || g.kind != .Window { continue }
+        if g.id == e.model.cur_grid { e.active_grid = g.id }
+        if !g.hidden && e.view_of_grid(g.id) is .Some(_) { splits += 1 }
+    }
+    let amount = if splits > 1 { e.dim_amount } else { 0.0 }
+    for vi in 0..e.views.len() {
+        let id = e.views[vi].id
+        let split = match e.model.find(id) {
+            .Some(gi) => id != 1 && e.model.grids[gi].kind == .Window
+            .None => false
+        }
+        let to = if split && id != e.active_grid { amount } else { 0.0 }
+        if to == e.views[vi].dim_to { continue }
+        e.views[vi].dim_to = to
+        let l = e.views[vi].dim
+        if e.motion() { Ca.animate(l, slide("opacity", shown_opacity(l), to.to_f64(), 0.18, "easeOut"), ns("dim")) }
+        Ca.set_opacity(l, to)
+    }
+}
+
+// MARK: spring
+
+pub fn Editor.start_ticker(mut e: Editor) needs { Mac } {
+    if e.ticking { return }
+    e.ticking = true
+    e.last_tick = 0.0
+    if e.setup.hidden {
+        // No window on screen means no display link. A plain timer stands in for tests.
+        e.timer = watch_timer(Tag { watch: .Beat, id: e.nvim.id, fd: -1 }, 1.0 / 60.0)
+        return
+    }
+    if e.link is .None {
+        let l = retained(Vw.display_link(e.view, e.view, Rt.sel(c"keelFrame:")))
+        // 60 fps cap, also on a 120 Hz display.
+        Vw.link_rates(l, FrameRates { min: 30.0, max: 60.0, preferred: 60.0 })
+        Vw.link_add(l, Ns.main_loop(Ns.run_loop_cls()), e.kit.common_modes)
+        e.link = .Some(l)
+    }
+    if e.link is .Some(l) { Vw.link_pause(l, false) }
+}
+
+pub fn Editor.stop_ticker(mut e: Editor) needs { Mac } {
+    e.ticking = false
+    unwatch(mut e.timer)
+    if e.link is .Some(l) { Vw.link_pause(l, true) }
+}
+
+/// One frame. `now` is in seconds.
+pub fn Editor.tick(mut e: Editor, now: f64) needs { Mac } {
+    if !e.ticking { return }
+    let dt = if e.last_tick == 0.0 { 1.0 / 60.0 } else { (now - e.last_tick).max(0.001).min(0.05) }
+    e.last_tick = now
+    let w = 4.0 / (e.scroll_ms / 1000.0)
+    let any = false
+    begin_quiet()
+    for vi in 0..e.views.len() {
+        if !e.views[vi].moving() { continue }
+        let gi = e.model.find(e.views[vi].id) ?? continue
+        if e.views[vi].step(e.model.grids[gi], e.raster, dt, w) { any = true }
+        if e.setup.stats { e.frames.push((now, e.views[vi].offset(e.raster))) }
+    }
+    end_quiet()
+    if !any { e.stop_ticker() }
+}

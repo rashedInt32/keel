@@ -1,0 +1,261 @@
+/// One nvim grid on screen, as layers. Rows inside the viewport live in `content`, keyed by a
+/// virtual line index, so a scroll only shifts `content` and adds the new rows.
+namespace keel
+
+/// A drawn row. `hash` says what of.
+@derive(Copy) priv struct RowLayer { layer: Obj, hash: u64 = 0, valid: bool = false }
+
+/// Everything `place` sets on a grid's layers. The same key means nothing to set.
+@derive(Copy, Eq)
+priv struct PlaceKey { frame: Rect, z: i64, hidden: bool, float: bool, clear: bool, bg: i64, glass: bool }
+
+pub struct GridView {
+    pub id: i64
+    pub wrapper: Obj  // position on screen
+    pub plate: Obj    // a shaped float: plain background behind the cut-away edge
+    pub shade: Obj    // a float's shadow, drawn over the plate and under the float
+    pub root: Obj     // clips the grid
+    pub host: Obj     // clips the scrolling rows
+    pub content: Obj  // slides
+    pub dim: Obj      // fades an inactive split toward the background
+    priv rows: Map<i64, RowLayer> = Map.new()
+    priv fixed: Map<i64, RowLayer> = Map.new()
+    pub base: i64 = 0
+    pub p: f64 = 0.0    // points still to travel
+    pub vel: f64 = 0.0
+    priv drawn: Option<(i64, i64, i64, i64)> = .None  // cols, rows, top and bottom margins of the rows on screen
+    pub top: i64 = 0
+    pub inner: i64 = 0
+    pub is_float: bool = false
+    pub dim_to: f32 = 0.0
+    priv clear_rows: Vec<bool> = []  // rows drawn see-through (a blended float)
+    pub clear: bool = false          // any of them
+    priv placed: Option<PlaceKey> = .None
+    // What `floats.blood` works out.
+    pub shape: Option<ShapeKey> = .None
+    pub shadow_base: f32 = 0.0         // the shadow this float's shape asks for
+    pub shadow: f32 = 0.0              // the shadow it casts now
+    pub covered: bool = false          // hidden under higher floats, as a layout's root box is
+    pub flat: bool = false             // stands inside a panel, a split or over everything: no shadow
+    pub base_hl: Option<u32> = .None   // the highlight most rows end in: this grid's own background
+    pub plate_colors: Vec<u32> = []    // premultiplied ARGB, one per cell
+    pub shape_path: Option<Obj> = .None  // the border's shape; none for a plain rectangle
+    pub cut: Option<Obj> = .None         // glass: where solid floats above hide this grid
+    pub frost: Option<Obj> = .None       // blurs what shows through a blended float (vim.g.keel_blur)
+    pub frost_key: Option<(i64, Rect)> = .None
+}
+
+pub fn GridView.new(kit: Kit, id: i64) -> GridView needs { Mac } {
+    let v = GridView {
+        id
+        wrapper: kit.layer()
+        plate: kit.layer()
+        shade: kit.layer()
+        root: kit.layer()
+        host: kit.layer()
+        content: kit.layer()
+        dim: kit.layer()
+    }
+    Ca.set_clips(v.root, true)
+    Ca.set_clips(v.host, true)
+    Ca.set_opacity(v.dim, 0.0)
+    Ca.set_hidden(v.plate, true)
+    // One pixel per cell, stretched to the cell. No blur between neighbours.
+    Ca.set_mag_filter(v.plate, ns("nearest"))
+    Ca.set_z(v.plate, -2.0)
+    Ca.set_z(v.shade, -1.0)
+    Ca.set_z(v.dim, 1.0)
+    for l in [v.plate, v.shade, v.root, v.dim] { Ca.add(v.wrapper, l) }
+    Ca.add(v.root, v.host)
+    Ca.add(v.host, v.content)
+    v
+}
+
+/// Lets go of what the layers do not hold themselves. The layers go with their parent.
+pub fn GridView.free(move v: GridView) needs { Mac } {
+    set_path(mut v.shape_path, .None)
+    set_path(mut v.cut, .None)
+}
+
+/// Replaces a path held at +1.
+pub fn set_path(mut slot: Option<Obj>, new: Option<Obj>) needs { Mac } {
+    if slot is .Some(old) { Rt.release(old) }
+    slot = new
+}
+
+pub fn GridView.moving(v: GridView) -> bool { v.p != 0.0 || v.vel != 0.0 }
+
+pub fn GridView.drop_rows(mut v: GridView) needs { Mac } {
+    for r in v.rows.values_view() { Ca.remove(r.layer) }
+    for r in v.fixed.values_view() { Ca.remove(r.layer) }
+    v.rows.clear()
+    v.fixed.clear()
+    v.clear_rows = []
+    v.clear = false
+    v.base = 0
+    v.p = 0.0
+    v.vel = 0.0
+    v.drawn = .None
+}
+
+/// Whether any row on screen is drawn opaque.
+pub fn GridView.has_opaque_row(v: GridView) -> bool needs { Mac } {
+    for r in v.rows.values_view() {
+        if Ca.is_opaque(r.layer) { return true }
+    }
+    false
+}
+
+/// The size of grid `g` in points.
+pub fn Raster.grid_size(r: Raster, g: Grid) -> Size { Size { w: g.cols.to_f64() * r.cell_w, h: g.rows.to_f64() * r.cell_h } }
+
+priv fn snap(v: f64, scale: f64) -> f64 { (v * scale).round() / scale }
+
+/// Brings the row layers up to date with grid `gi`, drawing only rows whose cells changed.
+/// True when the rows start to slide.
+pub fn GridView.sync(mut v: GridView, mut m: Model, gi: u64, mut r: Raster, smooth: bool) -> bool needs { Mac } {
+    let rows = m.grids[gi].rows
+    let cols = m.grids[gi].cols
+    let is_float = m.grids[gi].kind == .Float
+    let top = std.num.min(m.grids[gi].m_top, rows)
+    let bottom = std.num.min(m.grids[gi].m_bottom, rows - top)
+    let inner = rows - top - bottom
+    let full = m.grids[gi].full
+    let d = m.grids[gi].scroll
+    let slides = false
+    m.grids[gi].scroll = 0
+    let layout = (cols, rows, top, bottom)
+    if v.drawn != .Some(layout) {
+        v.drop_rows()
+        v.drawn = .Some(layout)
+        full = true
+        d = 0
+    }
+    v.top = top
+    v.inner = inner
+    Ca.set_frame(v.host, Rect.new(0.0, bottom.to_f64() * r.cell_h, cols.to_f64() * r.cell_w, inner.to_f64() * r.cell_h))
+    if d != 0 {
+        full = true
+        if smooth && std.num.max(d, -d) < inner {
+            v.base += d
+            let lim = inner.to_f64() * r.cell_h
+            v.p = (v.p + d.to_f64() * r.cell_h).clamp(-lim, lim)
+            slides = true
+        } else {
+            // A jump of a screen or more has nothing to slide past. Land at once.
+            v.p = 0.0
+            v.vel = 0.0
+        }
+    }
+    while v.clear_rows.len() < rows.to_u64() { v.clear_rows.push(false) }
+    for row in 0..rows {
+        let i = row.to_u64()
+        if full || m.grids[gi].dirty[i] { v.sync_row(m, gi, i, mut r, is_float) }
+        m.grids[gi].dirty[i] = false
+    }
+    v.clear = v.clear_rows.contains(true)
+    v.base_hl = .None
+    m.grids[gi].full = false
+    v.sweep()
+    v.apply_offset(m.grids[gi], r)
+    slides
+}
+
+priv fn GridView.sync_row(mut v: GridView, m: Model, gi: u64, row: u64, mut r: Raster, is_float: bool) needs { Mac } {
+    let g = m.grids[gi]
+    let cells: [Cell] = g.cells[row]
+    // A float is drawn edge to edge: its own colour, or see-through where it blends.
+    let clear = is_float && m.has_blend(cells)
+    let used = if is_float { cells.len() } else { m.used_cols(cells) }
+    let hash = m.row_hash(cells, used, clear)
+    v.clear_rows[row] = clear
+    let at = row.to_i64()
+    let scrolls = at >= v.top && at < v.top + v.inner
+    let key = if scrolls { v.base + (at - v.top) } else { at }
+    let found = if scrolls { v.rows.lookup(key) } else { v.fixed.lookup(key) }
+    let rl = found ?? RowLayer { layer: r.kit.layer() }
+    if found is .None {
+        if scrolls {
+            Ca.add(v.content, rl.layer)
+        } else {
+            Ca.set_z(rl.layer, 5.0)
+            Ca.add(v.root, rl.layer)
+        }
+    }
+    if !rl.valid || rl.hash != hash {
+        Ca.set_opaque(rl.layer, !clear && !r.glass)
+        let image: Option<Obj> = if used > 0 { r.create_row(m, cells, used, clear) } else { .None }
+        Ca.set_contents(rl.layer, image)
+        if image is .Some(o) { Rt.release(o) }
+        Ca.set_scale(rl.layer, r.scale)
+        rl.hash = hash
+        rl.valid = true
+    }
+    if scrolls { v.rows.insert(key, rl) } else { v.fixed.insert(key, rl) }
+    let y = if scrolls { -(key + 1).to_f64() * r.cell_h } else { (g.rows - 1 - at).to_f64() * r.cell_h }
+    Ca.set_frame(rl.layer, Rect.new(0.0, snap(y, r.scale), used.to_f64() * r.cell_w, r.cell_h))
+}
+
+/// Rows that slid out stay alive while the spring moves, so they can be seen leaving.
+priv fn GridView.sweep(mut v: GridView) needs { Mac } {
+    let lo = if v.moving() { v.base - v.inner } else { v.base }
+    let hi = if v.moving() { v.base + 2 * v.inner } else { v.base + v.inner }
+    let gone: Vec<i64> = []
+    for k in v.rows.keys_view() {
+        if k < lo || k >= hi { gone.push(k) }
+    }
+    for k in gone {
+        if v.rows.remove(k) is .Some(r) { Ca.remove(r.layer) }
+    }
+}
+
+priv fn GridView.apply_offset(v: GridView, g: Grid, r: Raster) needs { Mac } {
+    let y = -(v.base + v.inner).to_f64() * r.cell_h + snap(v.p, r.scale)
+    Ca.set_bounds(v.content, Rect.new(0.0, y, g.cols.to_f64() * r.cell_w, v.inner.to_f64() * r.cell_h))
+    Ca.set_position(v.content, Point { x: 0.0, y: 0.0 })
+}
+
+/// Moves a critically damped spring by `dt` seconds, solved exactly. Speed carries across new
+/// input. True while it still moves.
+pub fn GridView.step(mut v: GridView, g: Grid, r: Raster, dt: f64, w: f64) -> bool needs { Mac } {
+    let a = v.p
+    let b = v.vel + w * a
+    let e = (-w * dt).exp()
+    v.p = (a + b * dt) * e
+    v.vel = (b - w * (a + b * dt)) * e
+    let moves = v.p.abs() >= 0.3 || v.vel.abs() >= 8.0
+    if !moves {
+        v.p = 0.0
+        v.vel = 0.0
+        v.sweep()
+    }
+    v.apply_offset(g, r)
+    moves
+}
+
+/// Where the text sits, in points. What the eye sees.
+pub fn GridView.offset(v: GridView, r: Raster) -> f64 { v.base.to_f64() * r.cell_h - v.p }
+
+/// Puts the grid where it belongs. `frame` is its place in the view.
+///
+/// This runs on every flush. Setting a layer property, even to the value it has, can cost the
+/// compositor a pass, so an unchanged place sets nothing.
+pub fn GridView.place(mut v: GridView, m: Model, g: Grid, mut r: Raster, frame: Rect) needs { Mac } {
+    v.is_float = g.kind == .Float
+    if v.is_float { v.shape_float(m, g, mut r) }
+    let key = PlaceKey { frame, z: g.z, hidden: g.hidden, float: v.is_float, clear: v.clear, bg: m.bg, glass: r.glass }
+    if v.placed == .Some(key) { return }
+    v.placed = .Some(key)
+    let full = Rect.new(0.0, 0.0, frame.w, frame.h)
+    Ca.set_frame(v.wrapper, frame)
+    Ca.set_frame(v.root, full)
+    Ca.set_frame(v.dim, full)
+    Ca.set_bg(v.dim, .Some(r.color(m.bg)))
+    Ca.set_z(v.wrapper, g.z.to_f64())
+    Ca.set_hidden(v.wrapper, g.hidden)
+    // A blended float shows what is under it, not the editor colour. With glass on, the
+    // window's own see-through background shows instead.
+    let bg: Option<Obj> = if (v.is_float && v.clear) || r.glass { .None } else { .Some(r.color(m.bg)) }
+    Ca.set_bg(v.root, bg)
+    if !v.is_float && v.shape is .Some(_) { v.unshape(g, r) }
+}

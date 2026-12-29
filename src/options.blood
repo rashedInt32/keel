@@ -1,0 +1,155 @@
+/// Test and measurement switches. Launched by macOS (Dock, `open`, the `keel` command) there are
+/// no arguments. Any argument selects test mode, one window driven by flags:
+///
+///   Keel [flags] [-- nvim args...]
+///   --cwd DIR          folder for the window (default: current directory)
+///   --nvim PATH        nvim binary (default: first `nvim` in PATH)
+///   --frame W,H,X,Y    window frame in points
+///   --scale N          backing scale for --hidden runs (default: main screen)
+///   --scroll-ms N      override vim.g.keel_scroll_ms
+///   --no-smooth        override vim.g.keel_smooth
+///   --no-activate      show the window without taking focus
+///   --hidden           never show the window
+///   --snap SEC:PATH    write a PNG of the window at SEC, plus PATH.sha
+///   --dump SEC:PATH    write the editor state as JSON at SEC
+///   --open SEC:PATH    open PATH at SEC, the way an open event would
+///   --type SEC:TEXT    press TEXT key by key at SEC, through the real keyDown path
+///   --action SEC:NAME  run an action at SEC: copy, paste, save, close, scale1 (a display change), or grow
+///   --keys AT:RATE:COUNT:KEYS   send KEYS COUNT times at RATE Hz, starting at AT seconds
+///   --stats PATH       write frame and flush timings as JSON on exit
+///   --quit-at SEC
+namespace keel
+
+/// Something a test does at a set time. KEYS is nvim key notation, or @wheeldown / @wheelup for
+/// a mouse wheel step.
+pub enum Step {
+    Snap { path: str }
+    Dump { path: str }
+    Open { path: str }
+    Type { text: str }
+    Action { name: str }
+    Keys { keys: str, rate: f64, count: i64 }
+    QuitNvim
+    Finish
+}
+
+pub struct Timed { pub at: f64, pub step: Step }
+
+pub struct Options {
+    pub setup: Setup = Setup {}
+    pub steps: Vec<Timed> = []
+    pub counting: bool = false
+    pub stats: Option<str> = .None
+    pub no_activate: bool = false
+    pub frame: Option<Rect> = .None
+    pub scale: Option<f64> = .None
+    pub nvim_args: Vec<str> = []
+    pub cwd: Option<str> = .None
+    pub nvim_path: Option<str> = .None
+}
+
+/// A flag Keel cannot use, said the way it is printed.
+pub struct BadFlag { pub why: str }
+
+priv fn number(s: str) -> Option<f64> { (try std.num.parse_f64(s)).ok() }
+
+/// Splits off everything before the first colon.
+priv fn cut(s: str) -> Option<(str, str)> {
+    let i = (try s.find(":")).ok()?
+    .Some((s[..i].clone(), s[i + 1..].clone()))
+}
+
+/// "SEC:REST"
+priv fn timed(s: str) -> Option<(f64, str)> {
+    let (at, rest) = cut(s)?
+    .Some((number(at)?, rest))
+}
+
+priv fn keys_step(s: str) -> Option<Timed> {
+    let (at, a) = timed(s)?
+    let (rate, b) = timed(a)?
+    let (count, keys) = cut(b)?
+    let n = (try std.num.parse_i64(count)).ok()?
+    .Some(Timed { at, step: Step.Keys { keys, rate, count: n } })
+}
+
+priv fn window_frame(s: str) -> Option<Rect> {
+    let p: Vec<f64> = []
+    for part in s.split(",") {
+        if number(part) is .Some(v) { p.push(v) }
+    }
+    if p.len() != 4 { return .None }
+    .Some(Rect.new(p[2], p[3], p[0], p[1]))
+}
+
+pub fn parse_options(args: Vec<str>) -> Options fails { BadFlag } {
+    let o = Options {}
+    o.setup.test_mode = !args.is_empty()
+    let known: Vec<str> = ["--cwd", "--nvim", "--scale", "--scroll-ms", "--stats", "--quit-at", "--frame", "--snap",
+        "--dump", "--open", "--type", "--action", "--keys"]
+    let i: u64 = 0
+    while i < args.len() {
+        let flag = args[i].clone()
+        i += 1
+        if flag == "--" {
+            while i < args.len() {
+                o.nvim_args.push(args[i].clone())
+                i += 1
+            }
+            break
+        }
+        if flag == "--no-smooth" {
+            o.setup.smooth = .Some(false)
+            continue
+        }
+        if flag == "--no-activate" {
+            o.no_activate = true
+            continue
+        }
+        if flag == "--hidden" {
+            o.setup.hidden = true
+            continue
+        }
+        if !known.contains(flag) { fail BadFlag { why: "unknown flag $flag" } }
+        if i >= args.len() { fail BadFlag { why: "missing value for $flag" } }
+        let v = args[i].clone()
+        i += 1
+        if flag == "--cwd" {
+            o.cwd = .Some(v)
+        } else if flag == "--nvim" {
+            o.nvim_path = .Some(v)
+        } else if flag == "--scale" {
+            o.scale = number(v)
+        } else if flag == "--scroll-ms" {
+            o.setup.scroll_ms = number(v)
+        } else if flag == "--frame" {
+            o.frame = window_frame(v)
+        } else if flag == "--stats" {
+            o.stats = .Some(v)
+            o.setup.stats = true
+        } else if flag == "--quit-at" {
+            if number(v) is .Some(at) {
+                o.steps.push(Timed { at, step: Step.QuitNvim })
+                o.steps.push(Timed { at: at + 1.5, step: Step.Finish })
+            }
+        } else if flag == "--keys" {
+            if keys_step(v) is .Some(k) { o.steps.push(k.clone()) }
+        } else if timed(v) is .Some(t) {
+            if flag == "--dump" { o.counting = true }
+            let text = t.1.clone()
+            let step = if flag == "--snap" {
+                Step.Snap { path: text }
+            } else if flag == "--dump" {
+                Step.Dump { path: text }
+            } else if flag == "--open" {
+                Step.Open { path: text }
+            } else if flag == "--type" {
+                Step.Type { text }
+            } else {
+                Step.Action { name: text }
+            }
+            o.steps.push(Timed { at: t.0, step })
+        }
+    }
+    o
+}

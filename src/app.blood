@@ -1,0 +1,952 @@
+/// The app: its windows, one project folder and one nvim each, and what every event does to them.
+namespace keel
+
+pub struct Win {
+    pub id: u64
+    pub folder: str
+    pub window: Obj
+    pub ed: Editor
+    priv files: Vec<str>       // to open once nvim starts
+    priv starting: bool = true // waits for the environment
+    /// Set while an app quit waits on this window. Its closing must not rewrite the remembered
+    /// desk, even if the quit itself timed out meanwhile.
+    priv leaving: bool = false
+    priv asked_at: f64 = 0.0         // when the last close request went out
+    priv unanswered: bool = false    // true until nvim shows any sign of life after it
+}
+
+/// The login-shell probe while it runs.
+priv struct Probe { child: Child, source: Option<Obj>, bytes: Vec<u8>, since: f64 }
+
+priv struct Repeat { id: u64, win: u64, keys: str, left: i64, timer: Option<Obj> }
+
+pub struct App {
+    pub kit: Kit
+    pub opts: Options
+    pub memory: Memory
+    pub delegate: Obj
+    pub wins: Vec<Win> = []
+    priv next: u64 = 1
+    pub effects: Vec<Effect> = []
+    /// The environment nvim gets, once it is known.
+    priv vars: Option<Map<str, str>> = .None
+    priv probe: Option<Probe> = .None
+    // How long the probe took and whether it worked. Timing only; never the contents.
+    pub probe_ms: f64 = -1.0
+    pub probe_ok: bool = false
+    /// Children whose window has gone, until they have too.
+    priv orphans: Vec<i32> = []
+    priv repeats: Vec<Repeat> = []
+    priv restoring: bool = false
+    priv quitting: bool = false
+    priv asking: bool = false
+    priv quit_round: u64 = 0
+    /// KEEL_DEBUG=DIR at launch: SIGUSR1 writes every window's state and picture into DIR,
+    /// SIGUSR2 asks the app to quit the way Cmd+Q does, and windows open without taking focus.
+    /// For checking a real launch by script.
+    pub debug_dir: Option<str> = .None
+    pub launched_at: f64
+    priv done: bool = false
+}
+
+pub fn App.new(move kit: Kit, move opts: Options, delegate: Obj, debug_dir: Option<str>) -> App needs { Mac, std.sys.Env } {
+    // Tests use the environment they were started with. The app asks the login shell once.
+    let vars: Option<Map<str, str>> = if opts.setup.test_mode { .Some(clean_env(move process_env())) } else { .None }
+    App { kit, opts, memory: Memory.standard(), delegate, vars, debug_dir: debug_dir.clone(), launched_at: Ca.now() }
+}
+
+pub fn App.take_effects(mut a: App) -> Vec<Effect> {
+    let out = std.mem.take(mut a.effects)
+    for w in mut a.wins { out.append_move(std.mem.take(mut w.ed.effects)) }
+    out
+}
+
+priv fn App.win(a: App, id: u64) -> Option<u64> { a.wins.find_index { w => w.id == id } }
+priv fn App.by_window(a: App, window: Obj) -> Option<u64> { a.wins.find_index { w => w.window == window } }
+pub fn App.by_view(a: App, view: Obj) -> Option<u64> { a.wins.find_index { w => w.ed.view == view } }
+priv fn App.by_nvim(a: App, id: u64) -> Option<u64> { a.wins.find_index { w => w.ed.nvim.id == id } }
+priv fn App.by_folder(a: App, folder: str) -> Option<u64> { a.wins.find_index { w => w.folder == folder } }
+
+priv fn App.fresh_id(mut a: App) -> u64 {
+    a.next += 1
+    a.next
+}
+
+pub fn App.handle(mut a: App, move ev: Event) needs { Mac, std.Unsafe, std.sys.Fs, std.sys.Env, std.sys.Stdio } {
+    match move ev {
+        .WillLaunch => a.will_launch()
+        .Launched => { if a.opts.setup.test_mode { a.run_test() } }
+        .Open { targets } => a.open_targets(targets)
+        .Untitled => a.open_untitled()
+        .PickFolder { place } => a.effects.push(Effect.PickFolder { place })
+        .Picked { path, place } => match path {
+            .Some(p) => { let _ = a.open_folder(p, [], place) }
+            // Nothing chosen and nothing open: there is nothing to keep running for.
+            .None => { if a.wins.is_empty() { a.effects.push(Effect.Quit) } }
+        }
+        .OpenRecent { path } => match folder_at(path) {
+            // Checked again: the folder may have moved since the menu was built.
+            .Some(p) => { let _ = a.open_folder(p, [], .Tab) }
+            .None => a.effects.push(Effect.Beep)
+        }
+        .ClearRecent => a.memory.clear_recents()
+        .ShouldClose { window } => { if a.by_window(window) is .Some(i) { a.request_close(i, .None) } }
+        .WillClose { window } => { if a.by_window(window) is .Some(i) { a.drop_window(i, false) } }
+        .Changed { window } => { if a.by_window(window) is .Some(i) { a.update_insets(i) } }
+        .BecameKey { window } => { if a.by_window(window) is .Some(i) { a.became_key(i) } }
+        .ScaleChanged { window } => {
+            // Dragged to a display with another pixel density: draw everything again for it.
+            if a.opts.scale is .None && a.by_window(window) is .Some(i) { a.wins[i].ed.set_scale(Ak.backing_scale(window)) }
+        }
+        .Resized { view } => { if a.by_view(view) is .Some(i) { a.wins[i].ed.relayout() } }
+        .Attached { view } => { if a.by_view(view) is .Some(i) { a.wins[i].ed.apply_glass() } }
+        .Input { view, keys } => { if a.by_view(view) is .Some(i) { a.wins[i].ed.nvim.input(keys) } }
+        .KeyDown { view, key } => { if a.by_view(view) is .Some(i) { a.wins[i].ed.cur_key = .Some(key) } }
+        .KeyDone { view } => { if a.by_view(view) is .Some(i) { a.wins[i].ed.cur_key = .None } }
+        .Insert { view, text } => {
+            let i = a.by_view(view) ?? return
+            a.wins[i].ed.marked = ""
+            a.wins[i].ed.show_marked()
+            if !text.is_empty() { a.wins[i].ed.nvim.input(input_text(text)) }
+        }
+        .Mark { view, text } => {
+            let i = a.by_view(view) ?? return
+            a.wins[i].ed.marked = text
+            a.wins[i].ed.show_marked()
+        }
+        .PlainKey { view } => {
+            // The input system did not want this key. Hand it to nvim as it was pressed.
+            let i = a.by_view(view) ?? return
+            let keys: Option<str> = match a.wins[i].ed.cur_key {
+                .Some(k) => key_notation(k)
+                .None => .None
+            }
+            if keys is .Some(k) { a.wins[i].ed.nvim.input(k) }
+        }
+        .Font { view, step } => { if a.by_view(view) is .Some(i) { a.wins[i].ed.change_font(step) } }
+        .Copy { view } => { if a.by_view(view) is .Some(i) { a.wins[i].ed.copy_selection() } }
+        .Paste { view } => { if a.by_view(view) is .Some(i) { a.wins[i].ed.paste() } }
+        .Mouse { view, button, act, mods, at } => {
+            let i = a.by_view(view) ?? return
+            if act == .Press && button == .Left { let _ = Ak.make_first_responder(a.wins[i].window, view) }
+            a.wins[i].ed.mouse(button, act, mouse_modifiers(mods), at)
+        }
+        .Scroll { view, by, mods, at } => {
+            if a.by_view(view) is .Some(i) { a.wins[i].ed.scroll(by, mouse_modifiers(mods), at) }
+        }
+        .Dropped { view, targets } => a.dropped(view, targets)
+        .Frame { view, now } => { if a.by_view(view) is .Some(i) { a.wins[i].ed.tick(now) } }
+        .Blurred { view, on } => { if a.by_view(view) is .Some(i) { a.wins[i].ed.blurred_behind = on } }
+        .Fired { tag } => a.fired(tag)
+        .Exited { id, exit } => a.nvim_exited(id, exit)
+        .KillHard { pid } => a.bury(pid)
+        .AskStayed { id, ask } => { if a.win(id) is .Some(i) { a.ask_stayed(i, ask) } }
+        .Answered { id, question, first } => a.answered(id, question, first)
+        .QuitTimeout { round } => {
+            // Only the attempt that set this timer may be cancelled by it.
+            if a.quit_round == round { a.cancel_quit() }
+        }
+        .ProbeTimeout => a.probe_ended(false)
+        .Discard { layer } => {
+            Ca.remove(layer)
+            Rt.release(layer)
+        }
+        .Test { step } => a.run_step(step)
+    }
+}
+
+/// What must not run while a handler holds the app.
+pub fn carry_out(move f: Effect) needs { Mac, Hidden, std.Unsafe, std.sys.Fs, std.sys.Env, std.sys.Stdio } {
+    match move f {
+        .Blur { view, radius } => {
+            let on = blur_behind(view, radius)
+            post(Event.Blurred { view, on })
+        }
+        .PickFolder { place } => post(Event.Picked { path: pick_folder(), place })
+        .ReplyQuit { yes } => Ak.reply_terminate(shared_app(), yes)
+        .Quit => Ak.terminate(shared_app(), .None)
+        .Exit { code } => Px.exit(code)
+        .Type { view, text } => type_text(view, text)
+        .Beep => Ak.beep()
+    }
+}
+
+/// Blur behind a window: the CoreGraphics call terminals use for a frosted background. It is not
+/// public API, so it is looked up by name; when it is missing nothing is blurred. Radius 0 turns
+/// the blur off. True when the window server took a blur.
+priv fn blur_behind(view: Obj, radius: i64) -> bool needs { Mac, Hidden, std.Unsafe } {
+    let .Some(w) = Vw.window(view) else { return false }
+    defer Ak.invalidate_shadow(w)
+    let win = Ak.window_number(w)
+    if win <= 0 { return false }
+    let .Some(conn) = Hidden.dlsym(-2, c"CGSMainConnectionID") else { return false }
+    let .Some(set) = Hidden.dlsym(-2, c"CGSSetWindowBackgroundBlurRadius") else { return false }
+    let c = Hidden.call_connection(conn.raw())
+    let took = Hidden.call_blur(set.raw(), c, win.to_u32(), radius.to_u32()) == 0
+    took && radius > 0
+}
+
+priv fn pick_folder() -> Option<str> needs { Mac, std.sys.Fs } {
+    let p = Ak.open_panel(Ak.open_panel_cls())
+    Ak.panel_dirs(p, true)
+    Ak.panel_files(p, false)
+    Ak.panel_many(p, false)
+    Ak.panel_prompt(p, ns("Open"))
+    Ak.panel_message(p, ns("Choose a project folder"))
+    if Ak.run_modal(p) != 1 { return .None }
+    match validate_url(Ns.panel_url(p)?) {
+        .Some(.Folder { path }) => .Some(path.clone())
+        _ => .None
+    }
+}
+
+// MARK: launch
+
+priv fn App.will_launch(mut a: App) needs { Mac } {
+    if a.opts.setup.test_mode { return }
+    build_menu(a.delegate)
+    if a.debug_dir is .Some(_) {
+        for sig in [SIGUSR1, SIGUSR2] { let _ = watch(Tag { watch: .Signal, id: sig.to_u64(), fd: -1 }, sig.to_u64()) }
+    }
+}
+
+priv fn App.activate(a: App) needs { Mac } {
+    if a.debug_dir is .None { Ak.activate(shared_app(), true) }
+}
+
+// MARK: opening
+
+/// `keel .`, `keel file`, a Finder drop, or any other app's open request.
+priv fn App.open_targets(mut a: App, targets: Vec<Target>) needs { Mac, std.Unsafe, std.sys.Fs, std.sys.Env, std.sys.Stdio } {
+    if a.opts.setup.test_mode { return }
+    let folders: Vec<str> = []
+    let files: Vec<str> = []
+    for t in targets {
+        match t {
+            .Folder { path } => { if !folders.contains(path) { folders.push(path.clone()) } }
+            .File { path } => { if !files.contains(path) { files.push(path.clone()) } }
+        }
+    }
+    if folders.len() == 1 {
+        // The `keel` command sends the current folder with the file: the file opens there.
+        let _ = a.open_folder(folders[0], files, .Tab)
+        return
+    }
+    if folders.is_empty() && files.is_empty() && a.wins.is_empty() {
+        a.effects.push(Effect.Quit)
+        return
+    }
+    for f in folders { let _ = a.open_folder(f, [], .Tab) }
+    for f in files {
+        // Otherwise a file joins the window whose folder holds it, deepest first.
+        let home = parent_folder(f)
+        let depth: u64 = 0
+        for w in a.wins {
+            if f.starts_with("${w.folder}/") && w.folder.len() > depth {
+                depth = w.folder.len()
+                home = w.folder.clone()
+            }
+        }
+        let _ = a.open_folder(home, [f.clone()], .Tab)
+    }
+}
+
+/// Launched with nothing to open (Dock, Spotlight, a hotkey): the desk comes back as it was at
+/// the last quit, every folder in its window and tab, and the one that had focus in front. With
+/// none remembered, the last folder; with no last folder, the picker. Windows only: what each
+/// nvim shows is the config's business.
+priv fn App.open_untitled(mut a: App) needs { Mac, std.Unsafe, std.sys.Fs, std.sys.Env, std.sys.Stdio } {
+    if a.opts.setup.test_mode { return }
+    // A Dock click with every window minimised lands here too. Just bring one back.
+    if a.wins.len() > 0 {
+        let stored = a.memory.stored_recents()
+        let last: Option<u64> = if stored.is_empty() { .None } else { a.by_folder(stored[0]) }
+        a.focus(last ?? a.wins.len() - 1)
+        return
+    }
+    let groups = a.memory.open_groups()
+    let recent = a.memory.recents()
+    if !groups.is_empty() {
+        a.restoring = true
+        for g in groups {
+            let place: Place = .Window
+            for f in g { place = Place.TabOf { id: a.open_folder(f, [], place) } }
+        }
+        a.restoring = false
+        if !recent.is_empty() {
+            if a.by_folder(recent[0]) is .Some(i) { a.focus(i) }
+        }
+        a.save_open()
+    } else if !recent.is_empty() {
+        let _ = a.open_folder(recent[0], [], .Tab)
+    } else {
+        a.effects.push(Effect.PickFolder { place: .Window })
+    }
+}
+
+/// Opens `folder`, or focuses the window it already has. The window's id.
+priv fn App.open_folder(mut a: App, folder: str, files: Vec<str>, place: Place) -> u64 needs { Mac, std.Unsafe, std.sys.Fs, std.sys.Env, std.sys.Stdio } {
+    if a.by_folder(folder) is .Some(i) {
+        a.focus(i)
+        for f in files { a.wins[i].ed.edit(f) }
+        a.activate()
+        return a.wins[i].id
+    }
+    let host: Option<u64> = match place {
+        .Window => .None
+        .TabOf { id } => a.win(id)
+        .Tab => {
+            let front: Option<u64> = match Ak.key_window(shared_app()) {
+                .Some(w) => a.by_window(w)
+                .None => .None
+            }
+            if front is .None && a.wins.len() > 0 { .Some(a.wins.len() - 1) } else { front }
+        }
+    }
+    let i = a.new_window(folder, files)
+    a.wins[i].ed.model.counting = a.debug_dir is .Some(_)
+    if host is .Some(h) { Ak.add_tab(a.wins[h].window, a.wins[i].window, 1) }
+    a.focus(i)
+    a.activate()
+    let id = a.wins[i].id
+    a.start_nvim(id)
+    a.save_open()
+    id
+}
+
+priv fn App.dropped(mut a: App, view: Obj, targets: Vec<Target>) needs { Mac, std.Unsafe, std.sys.Fs, std.sys.Env, std.sys.Stdio } {
+    let at = a.by_view(view) ?? return
+    let id = a.wins[at].id
+    for t in targets {
+        match t {
+            .File { path } => { if a.win(id) is .Some(i) { a.wins[i].ed.edit(path) } }
+            .Folder { path } => { let _ = a.open_folder(path, [], Place.TabOf { id }) }
+        }
+    }
+}
+
+// MARK: windows
+
+/// Makes a window for `folder`, not yet shown. Its place in `wins`.
+priv fn App.new_window(mut a: App, folder: str, files: Vec<str>) -> u64 needs { Mac, std.Unsafe } {
+    let screen: Option<f64> = match Ak.main_screen(Ak.screen_cls()) {
+        .Some(s) => .Some(Ak.backing_scale(s))
+        .None => .None
+    }
+    let scale = a.opts.scale ?? screen ?? 2.0
+    let name = folder_name(folder)
+    let f = a.opts.frame ?? Rect.new(160.0, 160.0, 1400.0, 900.0)
+    // Titled, closable, miniaturizable, resizable, content under the title bar.
+    let w = Ak.new_window(Ns.alloc(Ak.window_cls()), f, 0x800f, 2, false)
+    let view = new_view(f.w, f.h)
+    let nvim_id = a.fresh_id()
+    let ed = Editor.new(a.kit, a.opts.setup, a.memory, view, nvim_id, scale, name)
+    Ak.set_clear_titlebar(w, true)
+    Ak.set_title_visibility(w, 1)
+    Ak.set_title(w, ns(name))
+    Ak.set_released_when_closed(w, false)
+    Ak.set_delegate(w, .Some(a.delegate))
+    Ak.set_tabbing_id(w, ns("keel"))
+    let id = a.fresh_id()
+    a.wins.push(Win { id, folder: folder.clone(), window: w, ed: move ed, files: files.clone() })
+    let i = a.wins.len() - 1
+    Ak.set_content_view(w, view)
+    a.wins[i].ed.apply_glass()
+    if !a.opts.setup.test_mode {
+        // Each folder remembers where its window was.
+        let auto = ns("keel $folder")
+        if !Ak.use_frame_name(w, auto) { Ak.center(w) }
+        let _ = Ak.set_autosave_name(w, auto)
+    }
+    Ns.observe(w, a.delegate, ns("contentLayoutRect"), 0, .None)
+    a.update_insets(i)
+    i
+}
+
+/// An autoreleased KeelView. The window it goes into keeps it.
+priv fn new_view(w: f64, h: f64) -> Obj needs { Mac } {
+    let cls = Rt.get_class(c"KeelView") ?? Vw.view_cls()
+    Rt.autorelease(Vw.new_view(Ns.alloc(cls), Rect.new(0.0, 0.0, w, h)))
+}
+
+/// The title text lines up with the window buttons. The grid starts below the title bar, and
+/// below the tab bar when macOS shows one.
+priv fn App.update_insets(mut a: App, i: u64) needs { Mac, std.Unsafe } {
+    if a.opts.setup.test_mode { return }
+    let w = a.wins[i].window
+    let h = Ak.frame(w).h
+    let top = (h - Ak.content_layout_rect(w).max_y()).max(0.0)
+    let center = match Ak.window_button(w, 0) {
+        .Some(b) => h - Vw.rect_to(b, Vw.bounds(b), .None).mid_y()
+        .None => a.wins[i].ed.title_center
+    }
+    a.wins[i].ed.set_insets(top, center)
+}
+
+priv fn App.focus(a: App, i: u64) needs { Mac } {
+    let w = a.wins[i].window
+    if Ak.is_miniaturized(w) { Ak.deminiaturize(w, .None) }
+    Ak.make_key(w, .None)
+    let _ = Ak.make_first_responder(w, a.wins[i].ed.view)
+}
+
+priv fn App.became_key(mut a: App, i: u64) needs { Mac, std.Unsafe } {
+    a.update_insets(i)
+    let _ = Ak.make_first_responder(a.wins[i].window, a.wins[i].ed.view)
+    a.wins[i].ed.ask_tunables()
+    if a.opts.setup.test_mode || a.restoring { return }
+    a.memory.note_recent(a.wins[i].folder)
+    // Tabs may have been dragged between windows since the last save.
+    a.save_open()
+}
+
+/// The open folders, as windows of tabs in their on-screen order. Kept current as windows come
+/// and go, and taken once more when a quit starts, so a cancelled or half-finished quit never
+/// shrinks it.
+priv fn App.save_open(a: App) needs { Mac } {
+    if a.opts.setup.test_mode || a.quitting || a.restoring { return }
+    let seen: Vec<Obj> = []
+    let groups: Vec<Vec<str>> = []
+    for w in a.wins {
+        if seen.contains(w.window) { continue }
+        let tabs: Vec<Obj> = []
+        if Ak.tabs(w.window) is .Some(list) {
+            for k in 0..Ns.count(list) { tabs.push(Ns.at(list, k)) }
+        } else {
+            tabs.push(w.window)
+        }
+        let g: Vec<str> = []
+        for t in tabs {
+            seen.push(t)
+            if a.by_window(t) is .Some(i) { g.push(a.wins[i].folder.clone()) }
+        }
+        if !g.is_empty() { groups.push(g) }
+    }
+    a.memory.set_open_groups(groups)
+}
+
+/// Starts nvim in window `id`, once the environment is known.
+priv fn App.start_nvim(mut a: App, id: u64) needs { Mac, std.Unsafe, std.sys.Fs, std.sys.Env, std.sys.Stdio } {
+    let i = a.win(id) ?? return
+    let .Some(vars) = a.vars.clone() else {
+        a.start_probe()
+        return
+    }
+    if !a.wins[i].starting { return }
+    a.wins[i].starting = false
+    let found: Option<str> = if a.opts.nvim_path is .Some(p) { .Some(p.clone()) } else { find_nvim(vars) }
+    let .Some(path) = found else {
+        a.failed(i, "Keel cannot find nvim", "It looked in your shell's PATH, /opt/homebrew/bin and /usr/local/bin.")
+        return
+    }
+    let args = a.opts.nvim_args.clone()
+    let files = std.mem.take(mut a.wins[i].files)
+    if !files.is_empty() {
+        args.push("--")
+        args.append_move(files)
+    }
+    let folder = a.wins[i].folder.clone()
+    match a.wins[i].ed.start(path, args, folder, vars) {
+        .Err(why) => a.failed(i, "Keel cannot start nvim", "$path: $why")
+        .Ok(_) => {
+            if a.opts.setup.test_mode {
+                let e = a.wins[i].ed
+                say("info font=\"${e.raster.family}\" cell=${e.raster.cell_w}x${e.raster.cell_h} grid=${e.cols}x${e.rows} nvim=${e.nvim.pid}")
+            }
+        }
+    }
+}
+
+/// A fresh nvim in the same window.
+priv fn App.restart(mut a: App, i: u64) needs { Mac, std.Unsafe, std.sys.Fs, std.sys.Env, std.sys.Stdio } {
+    let w = a.wins[i].window
+    Ak.set_edited(w, false)
+    let f = Vw.frame(a.wins[i].ed.view)
+    let view = new_view(f.w, f.h)
+    let nvim_id = a.fresh_id()
+    let ed = Editor.new(a.kit, a.opts.setup, a.memory, view, nvim_id, a.wins[i].ed.scale, a.wins[i].ed.title)
+    let old = std.mem.replace(mut a.wins[i].ed, move ed)
+    a.end_editor(move old)
+    a.wins[i].starting = true
+    Ak.set_content_view(w, view)
+    a.wins[i].ed.apply_glass()
+    a.update_insets(i)
+    let _ = Ak.make_first_responder(w, view)
+    let id = a.wins[i].id
+    a.start_nvim(id)
+}
+
+/// Asks nvim to stop, then makes sure of it. nvim handles SIGTERM on its event loop, so a
+/// blocked nvim would otherwise outlive its window.
+priv fn App.end_editor(mut a: App, move e: Editor) needs { Mac } {
+    if e.nvim.running {
+        e.nvim.signal(SIGTERM)
+        a.orphans.push(e.nvim.pid)
+        later(2.0, Event.KillHard { pid: e.nvim.pid })
+    }
+    e.free()
+}
+
+/// A process nobody shows any more: collect it if it has ended, end it if not.
+priv fn App.bury(mut a: App, pid: i32) needs { Mac } {
+    if !a.orphans.contains(pid) { return }
+    if reap(pid) is .Some(_) {
+        a.orphans.retain { p => p != pid }
+        return
+    }
+    let _ = Px.kill(pid, SIGKILL)
+    later(1.0, Event.KillHard { pid })
+}
+
+/// Takes window `i` out of the app. `close` when macOS has not closed it already.
+priv fn App.drop_window(mut a: App, i: u64, close: bool) needs { Mac } {
+    let .Some(win) = (try a.wins.remove(i)).ok() else { return }
+    let Win { window, ed, leaving, .. } = move win
+    Ns.unobserve(window, a.delegate, ns("contentLayoutRect"))
+    Ak.set_delegate(window, .None)
+    a.end_editor(move ed)
+    if close { Ak.close(window) }
+    let _ = Rt.autorelease(window)
+    if !leaving { a.save_open() }
+    if a.quitting && !a.asking && a.wins.is_empty() {
+        a.quitting = false
+        a.effects.push(Effect.ReplyQuit { yes: true })
+    }
+}
+
+// MARK: closing and quitting
+
+/// Asks nvim to quit. With unsaved buffers nvim shows its own prompt, and the window stays.
+/// `ask` hears about it if nvim carried on afterwards (the user cancelled the prompt).
+priv fn App.request_close(mut a: App, i: u64, ask: Option<Stay>) needs { Mac, std.Unsafe, std.sys.Stdio } {
+    if !a.wins[i].ed.nvim.running {
+        // No nvim behind this window: it died, or never started. Nothing to ask.
+        if Ak.attached_sheet(a.wins[i].window) is .Some(s) { Ak.end_sheet(a.wins[i].window, s) }
+        a.drop_window(i, true)
+        return
+    }
+    let now = Ca.now()
+    if a.wins[i].unanswered && now - a.wins[i].asked_at > 1.5 {
+        // The last request got no answer at all, not even to a ping. nvim is stuck.
+        if Ak.attached_sheet(a.wins[i].window) is .None {
+            a.alert(i, .Stuck, "nvim is not responding", "Force Close ends it. Unsaved changes in this window will be lost.",
+                .Some("Force Close"), "Wait")
+        }
+        if ask is .Some(s) { a.stayed(i, s) }
+        return
+    }
+    a.wins[i].asked_at = now
+    a.wins[i].unanswered = true
+    a.wins[i].ed.nvim.command("confirm qa")
+    // nvim answers this one even while it waits at a prompt. Silence means it is stuck.
+    a.wins[i].ed.nvim.request("nvim_get_mode", .Some(.Alive)) { mut w => w.write_array_len(0) }
+    if ask is .Some(s) { a.ask_stayed(i, s) }
+}
+
+/// Whether nvim carried on after a close request. nvim answers this at its own save prompt too,
+/// and on its way out while exit autocmds wait (an LSP shutdown).
+priv fn App.ask_stayed(mut a: App, i: u64, ask: Stay) needs { Mac, std.Unsafe } {
+    a.wins[i].ed.nvim.request("nvim_exec_lua", .Some(Reply.Stayed { ask })) { mut w =>
+        w.write_array_len(2)
+        put(mut w, "return { vim.v.exiting, vim.api.nvim_get_mode().mode }")
+        w.write_array_len(0)
+    }
+}
+
+/// v:exiting is set only on the way out. A mode starting with "r" is a prompt not yet answered,
+/// so the question is asked again until the user answers it.
+priv fn App.maybe_stayed(mut a: App, i: u64, ask: Stay, d: msgpack.Doc, got: msgpack.Node) needs { Mac, std.sys.Stdio } {
+    let .Some(exiting) = d.at(got, 0) else { return }
+    let .Some(mode) = d.at(got, 1) else { return }
+    if !d.is_nil(exiting) { return }
+    if (str_of(d, mode) ?? "").starts_with("r") {
+        later(0.3, Event.AskStayed { id: a.wins[i].id, ask })
+        return
+    }
+    a.stayed(i, ask)
+}
+
+priv fn App.stayed(mut a: App, i: u64, ask: Stay) needs { std.sys.Stdio } {
+    match ask {
+        .Test => say("stayed")
+        .Quit => {
+            a.wins[i].leaving = false
+            a.cancel_quit()
+        }
+    }
+}
+
+priv fn App.cancel_quit(mut a: App) {
+    if a.quitting && !a.asking {
+        a.quitting = false
+        a.effects.push(Effect.ReplyQuit { yes: false })
+    }
+}
+
+/// `NSApplication.TerminateReply`.
+const QUIT_NOW: u64 = 1
+const QUIT_LATER: u64 = 2
+
+/// Cmd+Q, logout and restart ask every nvim to quit. macOS waits for the answer: yes once every
+/// window has closed, no as soon as one nvim carries on (unsaved work and the user cancelled) or
+/// after three seconds with a prompt still open.
+pub fn App.should_quit(mut a: App) -> u64 needs { Mac, std.Unsafe, std.sys.Stdio } {
+    if a.opts.setup.test_mode || a.wins.is_empty() { return QUIT_NOW }
+    if a.quitting { return QUIT_LATER }
+    a.save_open()
+    a.quitting = true
+    a.asking = true
+    let ids = a.wins.map { w => w.id }
+    for id in ids {
+        if a.win(id) is .Some(i) {
+            a.wins[i].leaving = true
+            a.request_close(i, .Some(.Quit))
+        }
+    }
+    a.asking = false
+    if a.wins.is_empty() {
+        a.quitting = false
+        return QUIT_NOW
+    }
+    a.quit_round += 1
+    later(3.0, Event.QuitTimeout { round: a.quit_round })
+    QUIT_LATER
+}
+
+// MARK: questions
+
+priv fn App.failed(mut a: App, i: u64, title: str, info: str) needs { Mac, std.Unsafe, std.sys.Stdio } {
+    if a.opts.setup.test_mode {
+        note("$title: $info")
+        a.effects.push(Effect.Exit { code: 1 })
+        return
+    }
+    a.alert(i, .Failed, title, info, .None, "Close Window")
+}
+
+const QUESTIONS: [Question; 3] = [.Dead, .Failed, .Stuck]
+
+/// A sheet on window `i`. The answer comes back as `Event.Answered`.
+priv fn App.alert(a: App, i: u64, q: Question, title: str, info: str, first: Option<str>, second: str) needs { Mac, std.Unsafe } {
+    let kind: u64 = match q { .Dead => 0, .Failed => 1, .Stuck => 2 }
+    let two: u64 = if first is .Some(_) { 4 } else { 0 }
+    let .Some(b) = Px.new_block(1, std.mem.size_of<Block>()) else { return }
+    // A block's descriptor is two words: a reserved zero and the block's size. It sits in the
+    // same allocation, after the captured word.
+    b.write(Block {
+        isa: Px.global_block().raw(), flags: 0x1000_0000, reserved: 0, invoke: Calls.alert_done().raw(),
+        descriptor: b.raw() + 40, ctx: (a.wins[i].id << 8) | two | kind, d_reserved: 0, d_size: 40,
+    })
+    let o = Rt.autorelease(Ns.new_obj(Ak.alert_cls()))
+    Ak.set_alert_style(o, 0)
+    Ak.set_message(o, ns(title))
+    Ak.set_info(o, ns(info))
+    if first is .Some(t) { let _ = Ak.add_button(o, ns(t)) }
+    let _ = Ak.add_button(o, ns(second))
+    Ak.begin_sheet(o, a.wins[i].window, std.ffi.Ptr.as_const(b))
+}
+
+@c_fn("keel_alert_done")
+pub fn alert_done(b: std.ffi.Ptr<Block>, response: i64) {
+    provide { std.Unsafe } {
+        provide { std.sys.Host, Mac, Hidden } {
+            let word = b.read().ctx
+            let first = (word & 4) != 0 && response == 1000
+            post(Event.Answered { id: word >> 8, question: QUESTIONS[word & 3], first })
+        }
+    }
+}
+
+priv fn App.answered(mut a: App, id: u64, q: Question, first: bool) needs { Mac, std.Unsafe, std.sys.Fs, std.sys.Env, std.sys.Stdio } {
+    let i = a.win(id) ?? return
+    match q {
+        .Failed => a.drop_window(i, true)
+        .Dead => { if first { a.restart(i) } else { a.drop_window(i, true) } }
+        .Stuck => {
+            if !first { return }
+            a.wins[i].ed.nvim.signal(SIGKILL)
+            a.drop_window(i, true)
+        }
+    }
+}
+
+// MARK: what nvim says
+
+priv fn App.fired(mut a: App, t: Tag) needs { Mac, std.Unsafe, std.sys.Fs, std.sys.Env, std.sys.Stdio } {
+    match t.watch {
+        .Probe => a.read_probe(t.fd)
+        .Signal => {
+            if t.id == SIGUSR1.to_u64() { a.debug_dump() }
+            // Not straight from here: terminate waits for the quit answer in a nested run loop,
+            // and nothing else on the main queue could run until this returned. Cmd+Q arrives as
+            // an event, outside the queue, and this mirrors that.
+            if t.id == SIGUSR2.to_u64() { Ns.perform_later(shared_app(), Rt.sel(c"terminate:"), .None, false) }
+        }
+        .Repeat => a.repeat(t.id)
+        .Beat => { if a.by_nvim(t.id) is .Some(i) { a.wins[i].ed.tick(Ca.now()) } }
+        .Writable => { if a.by_nvim(t.id) is .Some(i) { a.wins[i].ed.nvim.flush_unsent() } }
+        .Errors => { if a.by_nvim(t.id) is .Some(i) { a.wins[i].ed.nvim.receive_errors(t.fd) } }
+        .Exit => a.check_exit(t.id)
+        .Output => {
+            let i = a.by_nvim(t.id) ?? return
+            for d in move a.wins[i].ed.nvim.receive(t.fd) {
+                if a.by_nvim(t.id) is .Some(k) { a.message(k, d) }
+            }
+        }
+    }
+}
+
+priv fn App.check_exit(mut a: App, id: u64) needs { Mac } {
+    let i = a.by_nvim(id) ?? return
+    if !a.wins[i].ed.nvim.running { return }
+    let .Some(exit) = a.wins[i].ed.nvim.collect() else {
+        // The process is going but not there to collect yet.
+        later(0.05, Event.Fired { tag: Tag { watch: .Exit, id, fd: -1 } })
+        return
+    }
+    // A failing exit waits a moment, so the last stderr lines arrive before the report.
+    later(if exit.status == 0 && !exit.signaled { 0.0 } else { 0.15 }, Event.Exited { id, exit })
+}
+
+priv fn App.nvim_exited(mut a: App, id: u64, exit: Exit) needs { Mac, std.Unsafe, std.sys.Fs, std.sys.Stdio } {
+    if a.opts.setup.test_mode {
+        say("nvim-exit status=${exit.status} signaled=${exit.signaled}")
+        a.finish()
+        return
+    }
+    let i = a.by_nvim(id) ?? return
+    if exit.status == 0 && !exit.signaled {
+        a.drop_window(i, true)
+        return
+    }
+    let info = if exit.signaled { "A signal ended it (number ${exit.status})." } else { "It exited with code ${exit.status}." }
+    info.push(" Unsaved changes in this window may be lost.")
+    let tail = last_chars(a.wins[i].ed.nvim.err_tail.trim(), 600)
+    if !tail.is_empty() { info.push("\n\n$tail") }
+    a.alert(i, .Dead, "nvim stopped unexpectedly", info, .Some("Reopen"), "Close Window")
+}
+
+/// One msgpack-RPC message: [2, method, args], [1, id, error, result] or [0, id, method, args].
+priv fn App.message(mut a: App, i: u64, d: msgpack.Doc) needs { Mac, std.Unsafe, std.sys.Stdio } {
+    let root = d.root()
+    let .Some(kind) = d.at(root, 0) else { return }
+    let .Some(second) = d.at(root, 1) else { return }
+    match int_of(d, kind) ?? -1 {
+        2 => {
+            let .Some(args) = d.at(root, 2) else { return }
+            let method = str_of(d, second) ?? ""
+            if method == "redraw" { a.wins[i].ed.redraw(d, args) }
+            if method == "keel_ready" { a.wins[i].ed.became_ready() }
+            if method == "keel_tune" { a.wins[i].ed.ask_tunables() }
+            if method == "keel_modified" {
+                // The close button's dot: unsaved changes somewhere in this window.
+                let on = match d.at(args, 0) {
+                    .Some(n) => bool_of(d, n) ?? false
+                    .None => false
+                }
+                Ak.set_edited(a.wins[i].window, on)
+            }
+        }
+        1 => {
+            let .Some(id) = d.as_uint64(second) else { return }
+            let .Some(reply) = a.wins[i].ed.nvim.answered(id) else { return }
+            let .Some(error) = d.at(root, 2) else { return }
+            let .Some(got) = d.at(root, 3) else { return }
+            a.reply(i, reply, d, error, got)
+        }
+        0 => { if d.as_uint64(second) is .Some(id) { a.wins[i].ed.nvim.refuse(id) } }
+        _ => {}
+    }
+}
+
+priv fn App.reply(mut a: App, i: u64, r: Reply, d: msgpack.Doc, error: msgpack.Node, got: msgpack.Node) needs { Mac, std.Unsafe, std.sys.Stdio } {
+    let ok = d.is_nil(error)
+    match r {
+        .Channel => a.wins[i].ed.attach(d, got)
+        .Script => { if !ok { note("keel window script failed: ${error_text(d, error)}") } }
+        .Attached => { if !ok { note("nvim_ui_attach failed: ${error_text(d, error)}") } }
+        .Tunables => { if ok { a.wins[i].ed.take_tunables(d, got) } }
+        .Alive => { a.wins[i].unanswered = false }
+        .Stayed { ask } => { if ok { a.maybe_stayed(i, ask, d, got) } }
+    }
+}
+
+/// nvim's errors are [code, message].
+priv fn error_text(d: msgpack.Doc, error: msgpack.Node) -> str {
+    let .Some(n) = d.at(error, 1) else { return "unknown error" }
+    str_of(d, n) ?? "unknown error"
+}
+
+/// A `redraw` notification: [[name, args, args...], ...].
+pub fn Editor.redraw(mut e: Editor, d: msgpack.Doc, events: msgpack.Node) needs { Mac, std.Unsafe } {
+    let it = d.array_iter(events)
+    while it.next() is .Some(ev) {
+        let parts = d.array_iter(ev)
+        let .Some(first) = parts.next() else { continue }
+        let .Some(name) = str_of(d, first) else { continue }
+        // An event with no arguments still counts once.
+        if d.len(ev) == 1 {
+            if e.model.apply(name, d, ev) { e.flush() }
+        }
+        while parts.next() is .Some(args) {
+            if e.model.apply(name, d, args) { e.flush() }
+        }
+    }
+}
+
+// MARK: the environment
+
+priv fn App.start_probe(mut a: App) needs { Mac, std.Unsafe, std.sys.Fs, std.sys.Env } {
+    if a.probe is .Some(_) { return }
+    let since = Ca.now()
+    match start(login_shell(), ["-ilc", PROBE], .None, process_env(), true) {
+        .Ok(child) => {
+            let source = watch(Tag { watch: .Probe, id: 0, fd: child.from }, child.from.to_u64())
+            a.probe = .Some(Probe { child, source, bytes: [], since })
+            later(PROBE_LIMIT, Event.ProbeTimeout)
+        }
+        .Err(_) => {
+            a.probe = .Some(Probe { child: Child { pid: 0, to: -1, from: -1, err: -1 }, source: .None, bytes: [], since })
+            later(0.0, Event.ProbeTimeout)
+        }
+    }
+}
+
+priv fn App.read_probe(mut a: App, fd: i32) needs { Mac, std.Unsafe, std.sys.Fs, std.sys.Env, std.sys.Stdio } {
+    let .Some(p) = std.mem.take(mut a.probe) else { return }
+    let buf: Vec<u8> = []
+    let got = read_some(fd, mut buf)
+    // Far more than any environment. A shell that never stops talking is cut off here.
+    if p.bytes.len() < 16 * 1024 * 1024 { p.bytes.push_bytes(buf) }
+    a.probe = .Some(move p)
+    if got is .End { a.probe_ended(true) }
+}
+
+/// The probe is over: it closed its output, or it ran out of time.
+priv fn App.probe_ended(mut a: App, finished: bool) needs { Mac, std.Unsafe, std.sys.Fs, std.sys.Env, std.sys.Stdio } {
+    if a.vars is .Some(_) { return }
+    let .Some(p) = std.mem.take(mut a.probe) else { return }
+    unwatch(mut p.source)
+    if p.child.pid > 0 {
+        // An interactive shell ignores a polite terminate. It has to be killed, or it stays
+        // behind for good.
+        if !finished { let _ = Px.kill(p.child.pid, SIGKILL) }
+        a.orphans.push(p.child.pid)
+        later(1.0, Event.KillHard { pid: p.child.pid })
+    }
+    let found: Option<Map<str, str>> = if finished { parse_env(p.bytes) } else { .None }
+    a.probe_ms = (Ca.now() - p.since) * 1000.0
+    a.probe_ok = found is .Some(_)
+    a.vars = .Some(clean_env(move found ?? fallback_env()))
+    let ids = a.wins.map { w => w.id }
+    for id in ids { a.start_nvim(id) }
+}
+
+// MARK: test mode
+
+priv fn App.run_test(mut a: App) needs { Mac, std.Unsafe, std.sys.Fs, std.sys.Env, std.sys.Stdio } {
+    let folder = a.opts.cwd.clone() ?? real_path(".") ?? "/"
+    let i = a.new_window(folder, [])
+    a.wins[i].ed.model.counting = a.opts.counting
+    if !a.opts.setup.hidden {
+        if a.opts.no_activate {
+            Ak.order_front(a.wins[i].window)
+        } else {
+            Ak.make_key(a.wins[i].window, .None)
+            Ak.activate(shared_app(), true)
+        }
+        let _ = Ak.make_first_responder(a.wins[i].window, a.wins[i].ed.view)
+    }
+    let id = a.wins[i].id
+    a.start_nvim(id)
+    for t in move std.mem.take(mut a.opts.steps) { later(t.at, Event.Test { step: t.step.clone() }) }
+}
+
+priv fn App.run_step(mut a: App, step: Step) needs { Mac, std.Unsafe, std.sys.Fs, std.sys.Stdio } {
+    if a.wins.is_empty() { return }
+    match step {
+        .Snap { path } => a.wins[0].ed.snapshot(path)
+        .Dump { path } => a.wins[0].ed.dump(path)
+        .Open { path } => a.wins[0].ed.edit(path)
+        .Type { text } => a.effects.push(Effect.Type { view: a.wins[0].ed.view, text: text.clone() })
+        .Keys { keys, rate, count } => {
+            if count <= 1 || rate <= 0.0 {
+                a.send_keys(0, keys)
+                return
+            }
+            let id = a.fresh_id()
+            let timer = watch_timer(Tag { watch: .Repeat, id, fd: -1 }, 1.0 / rate)
+            a.repeats.push(Repeat { id, win: a.wins[0].id, keys: keys.clone(), left: count, timer })
+        }
+        .Action { name } => a.run_action(name)
+        .QuitNvim => a.wins[0].ed.nvim.command("qa!")
+        .Finish => a.finish()
+    }
+}
+
+priv fn App.run_action(mut a: App, name: str) needs { Mac, std.Unsafe, std.sys.Stdio } {
+    if name == "copy" {
+        a.wins[0].ed.copy_selection()
+    } else if name == "paste" {
+        a.wins[0].ed.paste()
+    } else if name == "save" {
+        a.wins[0].ed.nvim.input("<D-s>")
+    } else if name == "scale1" {
+        // As if dragged to a non-Retina display.
+        a.wins[0].ed.set_scale(1.0)
+    } else if name == "close" {
+        // As a quit asks each window: prints "stayed" once nvim carries on.
+        a.request_close(0, .Some(.Test))
+    } else if name == "grow" {
+        // 41 pt taller: rows and a part of one, as a drag leaves it.
+        let b = a.wins[0].ed.bounds()
+        Ak.set_content_size(a.wins[0].window, Size { w: b.w, h: b.h + 41.0 })
+    } else {
+        note("unknown action $name")
+    }
+}
+
+/// `keys` is nvim key notation, or @wheeldown / @wheelup for a mouse wheel step at the middle of
+/// the view, as a trackpad would send it.
+priv fn App.send_keys(mut a: App, i: u64, keys: str) needs { Mac, std.Unsafe } {
+    let b = a.wins[i].ed.bounds()
+    let middle = Point { x: b.w / 2.0, y: b.h / 2.0 }
+    if keys == "@wheeldown" {
+        a.wins[i].ed.mouse(.Wheel, .Down, "", middle)
+    } else if keys == "@wheelup" {
+        a.wins[i].ed.mouse(.Wheel, .Up, "", middle)
+    } else {
+        a.wins[i].ed.nvim.input(keys)
+    }
+}
+
+priv fn App.repeat(mut a: App, id: u64) needs { Mac, std.Unsafe } {
+    let k = a.repeats.find_index { r => r.id == id } ?? return
+    let keys = a.repeats[k].keys.clone()
+    a.repeats[k].left -= 1
+    if a.win(a.repeats[k].win) is .Some(i) { a.send_keys(i, keys) }
+    if a.repeats[k].left <= 0 { unwatch(mut a.repeats[k].timer) }
+}
+
+priv fn App.finish(mut a: App) needs { Mac, std.sys.Fs, std.sys.Stdio } {
+    if a.done { return }
+    a.done = true
+    for w in a.wins {
+        if a.opts.stats is .Some(path) { w.ed.write_stats(path) }
+        w.ed.nvim.signal(SIGTERM)
+    }
+    a.effects.push(Effect.Exit { code: 0 })
+}
+
+/// Synthetic key presses, sent the way the window would send them.
+priv fn type_text(view: Obj, text: str) needs { Mac } {
+    let win: i64 = match Vw.window(view) {
+        .Some(w) => Ak.window_number(w)
+        .None => 0
+    }
+    for c in text.chars() {
+        let s = ns(std.text.from_scalar(c))
+        let e = Vw.key_event(Vw.event_cls(), 10, Point { x: 0.0, y: 0.0 }, 0, 0.0, win, .None, s, s, false, 0)
+        if e is .Some(k) { Vw.key_down(view, k) }
+    }
+}

@@ -1,0 +1,88 @@
+/// Mouse, wheel and clipboard, on their way to nvim.
+namespace keel
+
+@derive(Copy, Eq) pub enum Button { Left, Right, Middle, Wheel }
+@derive(Copy, Eq) pub enum Act { Press, Drag, Release, Up, Down }
+
+/// The topmost grid under `p`, with the row and column there.
+priv fn Editor.locate(e: Editor, p: Point) -> Option<(i64, i64, i64)> needs { Mac } {
+    let best: Option<(u64, Rect)> = .None
+    for v in e.views {
+        let gi = e.model.find(v.id) ?? continue
+        let f = Ca.frame(v.wrapper)
+        if e.model.grids[gi].hidden || !f.holds(p) { continue }
+        let higher = match best {
+            .Some(b) => e.model.grids[gi].z > e.model.grids[b.0].z
+            .None => true
+        }
+        if higher { best = .Some((gi, f)) }
+    }
+    let (gi, f) = best?
+    let g = e.model.grids[gi]
+    let row = std.num.clamp(((f.max_y() - p.y) / e.raster.cell_h).to_i64(), 0, std.num.max(g.rows - 1, 0))
+    let col = std.num.clamp(((p.x - f.x) / e.raster.cell_w).to_i64(), 0, std.num.max(g.cols - 1, 0))
+    .Some((g.id, row, col))
+}
+
+/// `at` is in view coordinates.
+pub fn Editor.mouse(mut e: Editor, button: Button, act: Act, mods: str, at: Point) needs { Mac, std.Unsafe } {
+    let .Some(cell) = e.locate(at) else { return }
+    if act == .Drag {
+        // One event per cell crossed, not one per pixel moved.
+        if e.last_drag == .Some(cell) { return }
+        e.last_drag = .Some(cell)
+    } else {
+        e.last_drag = .None
+    }
+    let name = match button { .Left => "left", .Right => "right", .Middle => "middle", .Wheel => "wheel" }
+    let verb = match act { .Press => "press", .Drag => "drag", .Release => "release", .Up => "up", .Down => "down" }
+    e.nvim.notify("nvim_input_mouse") { mut w =>
+        w.write_array_len(6)
+        put(mut w, name)
+        put(mut w, verb)
+        put(mut w, mods)
+        w.write_int64(cell.0)
+        w.write_int64(cell.1)
+        w.write_int64(cell.2)
+    }
+}
+
+/// What one `scrollWheel:` reports. `precise` is a trackpad; `began` its first event.
+@derive(Copy) pub struct Wheel { pub precise: bool, pub began: bool, pub dy: f64 }
+
+/// One `scrollWheel:`. The trackpad moves in whole lines. The spring smooths them; nothing
+/// tracks the finger.
+pub fn Editor.scroll(mut e: Editor, by: Wheel, mods: str, at: Point) needs { Mac, std.Unsafe } {
+    let lines: i64 = 0
+    if by.precise {
+        if by.began { e.wheel_left = 0.0 }
+        e.wheel_left += by.dy
+        lines = (e.wheel_left / e.raster.cell_h).to_i64()
+        e.wheel_left -= lines.to_f64() * e.raster.cell_h
+    } else if by.dy != 0.0 {
+        let n = std.num.max(1, by.dy.abs().round().to_i64())
+        lines = if by.dy > 0.0 { n } else { -n }
+    }
+    let act: Act = if lines > 0 { .Up } else { .Down }
+    for _i in 0..std.num.min(200, std.num.max(lines, -lines)) { e.mouse(.Wheel, act, mods, at) }
+}
+
+/// Only a selection has something to copy. Elsewhere `"+y` would wait for a motion. The redraw
+/// mode name says "visual" in Select mode too, where the keys would be typed over the selection.
+/// So nvim decides: <Plug>(keel-copy) is "+y in Visual mode and <C-g>"+y in Select mode (see
+/// `WINDOW_LUA`), and it travels in key order.
+pub fn Editor.copy_selection(mut e: Editor) needs { Mac, std.Unsafe } {
+    if e.model.mode_name.starts_with("visual") { e.nvim.input("<Plug>(keel-copy)") }
+}
+
+pub fn Editor.paste(mut e: Editor) needs { Mac, std.Unsafe } {
+    let board = Ak.pasteboard(Ak.pasteboard_cls())
+    let .Some(s) = Ak.pasteboard_text(board, e.kit.text_type) else { return }
+    let text = text_of(s)
+    e.nvim.notify("nvim_paste") { mut w =>
+        w.write_array_len(3)
+        put(mut w, text)
+        w.write_bool(true)
+        w.write_int64(-1)
+    }
+}

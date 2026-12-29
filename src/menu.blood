@@ -1,0 +1,103 @@
+/// The menu bar, Open Recent and the Dock menu.
+namespace keel
+
+priv fn add(m: Obj, title: str, action: Option<Sel>, key: str, mods: u64) -> Obj needs { Mac } {
+    let i = Rt.autorelease(Ak.new_item(Ns.alloc(Ak.item_cls()), ns(title), action, ns(key)))
+    Ak.set_key_mask(i, mods)
+    Ak.add_item(m, i)
+    i
+}
+
+priv fn rule(m: Obj) needs { Mac } { Ak.add_item(m, Ak.separator(Ak.item_cls())) }
+
+priv fn new_menu(title: str) -> Obj needs { Mac } { Rt.autorelease(Ak.new_menu(Ns.alloc(Ak.menu_cls()), ns(title))) }
+
+priv fn add_menu(bar: Obj, title: str) -> Obj needs { Mac } {
+    let item = Rt.autorelease(Ns.new_init(Ns.alloc(Ak.item_cls())))
+    let m = new_menu(title)
+    Ak.set_submenu(item, m)
+    Ak.add_item(bar, item)
+    m
+}
+
+/// `me` is the app's delegate, the target of the items that are Keel's own. Items without a
+/// target go to whatever has focus.
+pub fn build_menu(me: Obj) needs { Mac } {
+    let bar = new_menu("")
+
+    let app = add_menu(bar, "Keel")
+    let _ = add(app, "About Keel", .Some(Rt.sel(c"orderFrontStandardAboutPanel:")), "", COMMAND)
+    rule(app)
+    let _ = add(app, "Hide Keel", .Some(Rt.sel(c"hide:")), "h", COMMAND)
+    let _ = add(app, "Hide Others", .Some(Rt.sel(c"hideOtherApplications:")), "h", COMMAND | OPTION)
+    let _ = add(app, "Show All", .Some(Rt.sel(c"unhideAllApplications:")), "", COMMAND)
+    rule(app)
+    let _ = add(app, "Quit Keel", .Some(Rt.sel(c"terminate:")), "q", COMMAND)
+
+    let file = add_menu(bar, "File")
+    Ak.set_target(add(file, "Open Folder…", .Some(Rt.sel(c"openFolderPanel:")), "o", COMMAND), me)
+    let recent = new_menu("Open Recent")
+    Ak.set_delegate(recent, .Some(me))
+    Ak.set_submenu(add(file, "Open Recent", .None, "", COMMAND), recent)
+    Ak.set_target(add(file, "New Tab…", .Some(Rt.sel(c"newTab:")), "t", COMMAND), me)
+    rule(file)
+    let _ = add(file, "Save", .Some(Rt.sel(c"saveBuffer:")), "s", COMMAND)
+    let _ = add(file, "Close", .Some(Rt.sel(c"performClose:")), "w", COMMAND)
+
+    let edit = add_menu(bar, "Edit")
+    let _ = add(edit, "Copy", .Some(Rt.sel(c"copy:")), "c", COMMAND)
+    let _ = add(edit, "Paste", .Some(Rt.sel(c"paste:")), "v", COMMAND)
+    rule(edit)
+    let _ = add(edit, "Emoji & Symbols", .Some(Rt.sel(c"orderFrontCharacterPalette:")), " ", COMMAND | CONTROL)
+
+    let view = add_menu(bar, "View")
+    let _ = add(view, "Bigger", .Some(Rt.sel(c"biggerFont:")), "+", COMMAND)
+    let _ = add(view, "Smaller", .Some(Rt.sel(c"smallerFont:")), "-", COMMAND)
+    let _ = add(view, "Actual Size", .Some(Rt.sel(c"actualFont:")), "0", COMMAND)
+    rule(view)
+    let _ = add(view, "Enter Full Screen", .Some(Rt.sel(c"toggleFullScreen:")), "f", COMMAND | CONTROL)
+
+    let win = add_menu(bar, "Window")
+    let _ = add(win, "Minimize", .Some(Rt.sel(c"performMiniaturize:")), "m", COMMAND)
+    let _ = add(win, "Zoom", .Some(Rt.sel(c"performZoom:")), "", COMMAND)
+    Ak.set_main_menu(shared_app(), bar)
+    Ak.set_windows_menu(shared_app(), win)
+}
+
+/// Adds the recent folders to `m`: the folder name, with where it lives when two share a name.
+/// Built without touching the disk, so a folder on a share that has gone away cannot hang the
+/// menu; a click checks it.
+priv fn add_recent(m: Obj, me: Obj) needs { Mac, std.Unsafe } {
+    let paths = Memory.standard().stored_recents()
+    let icon = Ak.image_named(Ak.image_cls(), Ak.folder_image().read())
+    if icon is .Some(i) { Ak.set_image_size(i, Size { w: 16.0, h: 16.0 }) }
+    let names = paths.map { p => folder_name(p) }
+    for i in 0..paths.len() {
+        let same: u64 = 0
+        for n in names {
+            if n == names[i] { same += 1 }
+        }
+        let title = names[i].clone()
+        if same > 1 { title.push(" — ${text_of(Ns.tilde(ns(parent_folder(paths[i]))))}") }
+        let item = add(m, title, .Some(Rt.sel(c"openRecent:")), "", COMMAND)
+        Ak.set_target(item, me)
+        Ak.set_represented(item, ns(paths[i]))
+        Ak.set_tooltip(item, Ns.tilde(ns(paths[i])))
+        Ak.set_image(item, icon)
+    }
+    if paths.len() > 0 { rule(m) }
+}
+
+pub fn fill_recent_menu(m: Obj, me: Obj) needs { Mac, std.Unsafe } {
+    Ak.remove_items(m)
+    add_recent(m, me)
+    let clear: Option<Sel> = if Ak.item_count(m) == 0 { .None } else { .Some(Rt.sel(c"clearRecent:")) }
+    Ak.set_target(add(m, "Clear Menu", clear, "", COMMAND), me)
+}
+
+pub fn recent_dock_menu(me: Obj) -> Obj needs { Mac, std.Unsafe } {
+    let m = new_menu("")
+    add_recent(m, me)
+    Ak.set_target(add(m, "Open Folder…", .Some(Rt.sel(c"openFolderPanel:")), "", COMMAND), me)
+    m
+}

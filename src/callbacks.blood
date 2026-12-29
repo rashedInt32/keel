@@ -1,0 +1,429 @@
+/// The two Objective-C classes Keel defines, and the functions macOS calls on them.
+///
+/// Each function turns its call into an `Event`, or answers a question from what the app holds.
+/// Methods that share a shape share a function, which tells them apart by selector name.
+namespace keel
+
+priv fn method(c: Cls, name: std.ffi.CStr, f: u64, types: std.ffi.CStr) needs { Mac } {
+    let _ = Rt.add_method(c, Rt.sel(name), Imp { raw: f }, types)
+}
+
+priv fn conform(c: Cls, name: std.ffi.CStr) needs { Mac } {
+    if Rt.protocol(name) is .Some(p) { let _ = Rt.add_protocol(c, p) }
+}
+
+/// The view: keys, text input, mouse, drops and frames.
+pub fn define_view() -> bool needs { Mac } {
+    let .Some(c) = Rt.allocate(Vw.view_cls(), c"KeelView", 0) else { return false }
+    conform(c, c"NSTextInputClient")
+    let did = Calls.did().raw()
+    for name in [
+        c"keyDown:", c"mouseDown:", c"mouseDragged:", c"mouseUp:", c"rightMouseDown:", c"rightMouseDragged:", c"rightMouseUp:",
+        c"otherMouseDown:", c"otherMouseUp:", c"scrollWheel:", c"copy:", c"paste:", c"saveBuffer:", c"biggerFont:",
+        c"smallerFont:", c"actualFont:", c"keelFrame:",
+    ] { method(c, name, did, c"v@:@") }
+    method(c, c"performKeyEquivalent:", Calls.says().raw(), c"B@:@")
+    method(c, c"performDragOperation:", Calls.says().raw(), c"B@:@")
+    method(c, c"acceptsFirstResponder", Calls.yes().raw(), c"B@:")
+    method(c, c"setFrameSize:", Calls.resized().raw(), c"v@:{CGSize=dd}")
+    method(c, c"viewDidMoveToWindow", Calls.attached().raw(), c"v@:")
+    method(c, c"draggingEntered:", Calls.drag_entered().raw(), c"Q@:@")
+    method(c, c"insertText:replacementRange:", Calls.insert().raw(), c"v@:@{_NSRange=QQ}")
+    method(c, c"setMarkedText:selectedRange:replacementRange:", Calls.mark().raw(), c"v@:@{_NSRange=QQ}{_NSRange=QQ}")
+    method(c, c"unmarkText", Calls.unmark().raw(), c"v@:")
+    method(c, c"hasMarkedText", Calls.has_marked().raw(), c"B@:")
+    method(c, c"markedRange", Calls.marked_range().raw(), c"{_NSRange=QQ}@:")
+    method(c, c"selectedRange", Calls.selected_range().raw(), c"{_NSRange=QQ}@:")
+    method(c, c"attributedSubstringForProposedRange:actualRange:", Calls.substring().raw(), c"@@:{_NSRange=QQ}^{_NSRange=QQ}")
+    method(c, c"validAttributesForMarkedText", Calls.mark_attributes().raw(), c"@@:")
+    method(c, c"firstRectForCharacterRange:actualRange:", Calls.first_rect().raw(),
+        c"{CGRect={CGPoint=dd}{CGSize=dd}}@:{_NSRange=QQ}^{_NSRange=QQ}")
+    method(c, c"characterIndexForPoint:", Calls.index_at().raw(), c"Q@:{CGPoint=dd}")
+    method(c, c"doCommandBySelector:", Calls.plain_key().raw(), c"v@::")
+    Rt.register(c)
+    true
+}
+
+/// The delegate of the app, of every window and of the Open Recent menu. Its class carries the
+/// handles of the app's boxes; see `boxes`.
+pub fn define_delegate() -> Option<Cls> needs { Mac } {
+    let c = Rt.allocate(Ak.object_cls(), c"KeelDelegate", 16)?
+    conform(c, c"NSApplicationDelegate")
+    conform(c, c"NSWindowDelegate")
+    conform(c, c"NSMenuDelegate")
+    let did = Calls.did().raw()
+    for name in [
+        c"applicationWillFinishLaunching:", c"applicationDidFinishLaunching:", c"menuNeedsUpdate:", c"openFolderPanel:",
+        c"newTab:", c"newWindowForTab:", c"openRecent:", c"clearRecent:", c"windowWillClose:",
+        c"windowDidChangeOcclusionState:", c"windowDidChangeBackingProperties:", c"windowDidResize:", c"windowDidBecomeKey:",
+    ] { method(c, name, did, c"v@:@") }
+    let says = Calls.says().raw()
+    for name in [c"windowShouldClose:", c"applicationOpenUntitledFile:", c"applicationShouldTerminateAfterLastWindowClosed:"] {
+        method(c, name, says, c"B@:@")
+    }
+    method(c, c"application:openURLs:", Calls.open_urls().raw(), c"v@:@@")
+    method(c, c"applicationShouldHandleReopen:hasVisibleWindows:", Calls.reopen().raw(), c"B@:@B")
+    method(c, c"applicationDockMenu:", Calls.dock_menu().raw(), c"@@:@")
+    method(c, c"applicationShouldTerminate:", Calls.should_quit().raw(), c"Q@:@")
+    method(c, c"observeValueForKeyPath:ofObject:change:context:", Calls.layout_changed().raw(), c"v@:@@@^v")
+    Rt.register(c)
+    .Some(c)
+}
+
+priv fn name_of(s: Sel) -> str needs { Mac } { Rt.sel_name(s).to_str() ?? "" }
+
+/// Every method that takes one object and answers nothing.
+@c_fn("keel_did")
+pub fn did(me: Obj, cmd: Sel, arg: Option<Obj>) {
+    provide { std.Unsafe } {
+        provide { std.sys.Host, Mac, Hidden } {
+            let name = name_of(cmd)
+            if delegate_did(me, name, arg) { return }
+            view_did(me, name, arg)
+        }
+    }
+}
+
+priv fn view_did(me: Obj, name: str, arg: Option<Obj>) needs { Mac, Hidden, std.Unsafe, std.sys.Fs, std.sys.Env, std.sys.Stdio } {
+    if name == "copy:" { return post(Event.Copy { view: me }) }
+    if name == "paste:" { return post(Event.Paste { view: me }) }
+    // File > Save. nvim decides what <D-s> does; by default it writes the buffer.
+    if name == "saveBuffer:" { return post(Event.Input { view: me, keys: "<D-s>" }) }
+    if name == "biggerFont:" { return post(Event.Font { view: me, step: 1 }) }
+    if name == "smallerFont:" { return post(Event.Font { view: me, step: -1 }) }
+    if name == "actualFont:" { return post(Event.Font { view: me, step: 0 }) }
+    let .Some(e) = arg else { return }
+    if name == "keelFrame:" { return post(Event.Frame { view: me, now: Vw.link_time(e) }) }
+    if name == "keyDown:" { return key_down(me, e) }
+    if name == "scrollWheel:" {
+        let at = Vw.point_from(me, Vw.location(e), .None)
+        let precise = Vw.precise(e)
+        let began = precise && Vw.phase(e) == 1
+        return post(Event.Scroll { view: me, by: Wheel { precise, began, dy: Vw.delta_y(e) }, mods: Vw.modifiers(e), at })
+    }
+    mouse(me, e)
+}
+
+/// `NSEvent.EventType`, for mouse buttons.
+priv fn mouse(me: Obj, e: Obj) needs { Mac, Hidden, std.Unsafe, std.sys.Fs, std.sys.Env, std.sys.Stdio } {
+    let (button, act): (Button, Act) = match Vw.event_type(e) {
+        1 => (.Left, .Press)
+        2 => (.Left, .Release)
+        6 => (.Left, .Drag)
+        3 => (.Right, .Press)
+        4 => (.Right, .Release)
+        7 => (.Right, .Drag)
+        25 => (.Middle, .Press)
+        26 => (.Middle, .Release)
+        _ => return
+    }
+    if button == .Middle && Vw.button(e) != 2 { return }
+    let at = Vw.point_from(me, Vw.location(e), .None)
+    post(Event.Mouse { view: me, button, act, mods: Vw.modifiers(e), at })
+}
+
+priv fn read_key(e: Obj) -> Key needs { Mac } {
+    let chars = match Vw.characters(e) { .Some(s) => text_of(s), .None => "" }
+    let plain = match Vw.plain_characters(e) { .Some(s) => text_of(s), .None => "" }
+    Key { code: Vw.key_code(e), mods: Vw.modifiers(e), chars, plain }
+}
+
+priv fn is_composing(view: Obj) -> bool needs { Mac, std.Unsafe } {
+    ask(false) { a =>
+        match a.by_view(view) {
+            .Some(i) => !a.wins[i].ed.marked.is_empty()
+            .None => false
+        }
+    }
+}
+
+priv fn key_down(me: Obj, e: Obj) needs { Mac, Hidden, std.Unsafe, std.sys.Fs, std.sys.Env, std.sys.Stdio } {
+    let k = read_key(e)
+    if !is_composing(me) {
+        // Chords and named keys go straight to nvim. Option is Meta, so it never composes.
+        if k.has(CONTROL) || k.has(OPTION) || k.has(COMMAND) || special_key(k.code) is .Some(_) {
+            if key_notation(k) is .Some(keys) { post(Event.Input { view: me, keys: keys.clone() }) }
+            return
+        }
+        // Function-row extras arrive as private-use characters. They are not text.
+        if !k.chars.is_empty() {
+            let c = std.text.decode_char(k.chars, 0).c
+            if c >= 0xf700 && c <= 0xf8ff { return }
+        }
+    }
+    // Plain typing goes through the macOS input system: input methods, dead keys, emoji.
+    post(Event.KeyDown { view: me, key: move k })
+    Vw.interpret(me, ns_array([e]))
+    post(Event.KeyDone { view: me })
+}
+
+/// Cmd keys. True when the key is spoken for.
+priv fn key_equivalent(me: Obj, e: Obj) -> bool needs { Mac, Hidden, std.Unsafe, std.sys.Fs, std.sys.Env, std.sys.Stdio } {
+    let .Some(w) = Vw.window(me) else { return false }
+    if Vw.event_type(e) != 10 || Ak.first_responder(w) != .Some(me) { return false }
+    let k = read_key(e)
+    // Cmd+` cycles windows; macOS owns it.
+    if !k.has(COMMAND) || k.code == 50 { return false }
+    if !k.has(CONTROL) && !k.has(OPTION) {
+        let step: Option<i64> = if k.plain == "=" || k.plain == "+" { .Some(1) }
+            else if k.plain == "-" { .Some(-1) }
+            else if k.plain == "0" { .Some(0) }
+            else { .None }
+        if step is .Some(n) {
+            post(Event.Font { view: me, step: n })
+            return true
+        }
+    }
+    // The menu owns its fixed set (quit, close, open, tab, copy, paste, hide, minimise).
+    if Ak.main_menu(shared_app()) is .Some(m) {
+        if Ak.menu_key(m, e) { return true }
+    }
+    // Every other Cmd key is nvim's, as <D-x>.
+    if key_notation(k) is .Some(keys) { post(Event.Input { view: me, keys: keys.clone() }) }
+    true
+}
+
+/// Anything dropped comes from another app. Only real local folders and files pass, the same
+/// check as an open event.
+priv fn drop_targets(info: Obj) -> Vec<Target> needs { Mac, std.Unsafe, std.sys.Fs } {
+    let options = Ns.dict(Ns.mut_dict_cls())
+    Ns.dict_set(options, Ns.number_b(Ns.number_cls(), true), Ak.file_urls_only().read())
+    let classes = ns_array([])
+    if Rt.get_class(c"NSURL") is .Some(c) { Ns.array_add(classes, Rt.class_object(c)) }
+    let .Some(urls) = Ak.read_objects(Ak.dragging_pasteboard(info), classes, options) else { return [] }
+    url_targets(urls)
+}
+
+/// At most 32, each checked.
+priv fn url_targets(urls: Obj) -> Vec<Target> needs { Mac, std.sys.Fs } {
+    let out: Vec<Target> = []
+    for i in 0..std.num.min(Ns.count(urls), 32) {
+        if validate_url(Ns.at(urls, i)) is .Some(t) { out.push(t.clone()) }
+    }
+    out
+}
+
+/// Every method that takes one object and answers yes or no.
+@c_fn("keel_says")
+pub fn says(me: Obj, cmd: Sel, arg: Option<Obj>) -> bool {
+    provide { std.Unsafe } {
+        provide { std.sys.Host, Mac, Hidden } {
+            let name = name_of(cmd)
+            if name == "applicationShouldTerminateAfterLastWindowClosed:" {
+                return ask(true) { a => !a.opts.setup.test_mode }
+            }
+            if name == "applicationOpenUntitledFile:" {
+                post(Event.Untitled)
+                return true
+            }
+            let .Some(o) = arg else { return false }
+            if name == "windowShouldClose:" {
+                post(Event.ShouldClose { window: o })
+                return false
+            }
+            if name == "performDragOperation:" {
+                let targets = drop_targets(o)
+                let any = !targets.is_empty()
+                if any { post(Event.Dropped { view: me, targets: move targets }) }
+                return any
+            }
+            if name == "performKeyEquivalent:" { return key_equivalent(me, o) }
+            false
+        }
+    }
+}
+
+@c_fn("keel_yes")
+pub fn yes(_me: Obj, _cmd: Sel) -> bool { true }
+
+@c_fn("keel_resized")
+pub fn resized(me: Obj, _cmd: Sel, move s: Size) {
+    provide { std.Unsafe } {
+        provide { std.sys.Host, Mac, Hidden } {
+            if Rt.get_class(c"KeelView") is .Some(c) { Vw.super_set_frame_size(me, c, move s) }
+            post(Event.Resized { view: me })
+        }
+    }
+}
+
+@c_fn("keel_attached")
+pub fn attached(me: Obj, _cmd: Sel) {
+    provide { std.Unsafe } {
+        provide { std.sys.Host, Mac, Hidden } {
+            if Rt.get_class(c"KeelView") is .Some(c) { Vw.super_did_move(me, c) }
+            post(Event.Attached { view: me })
+        }
+    }
+}
+
+/// `NSDragOperation`: copy, or nothing.
+@c_fn("keel_drag_entered")
+pub fn drag_entered(_me: Obj, _cmd: Sel, info: Obj) -> u64 {
+    provide { std.Unsafe } {
+        provide { std.sys.Host, Mac } { if drop_targets(info).is_empty() { 0 } else { 1 } }
+    }
+}
+
+// MARK: text input. Input methods, dead keys and the emoji picker all arrive here.
+
+/// The text of what an input method hands over: a string, plain or attributed.
+priv fn input_string(o: Obj) -> str needs { Mac } {
+    if Ns.is_kind(o, Ns.attributed_cls()) { text_of(Ns.attr_text(o)) } else { string_in(o) ?? "" }
+}
+
+@c_fn("keel_insert")
+pub fn insert(me: Obj, _cmd: Sel, text: Obj, move _over: Range) {
+    provide { std.Unsafe } {
+        provide { std.sys.Host, Mac, Hidden } { post(Event.Insert { view: me, text: input_string(text) }) }
+    }
+}
+
+@c_fn("keel_mark")
+pub fn mark(me: Obj, _cmd: Sel, text: Obj, move _selected: Range, move _over: Range) {
+    provide { std.Unsafe } {
+        provide { std.sys.Host, Mac, Hidden } { post(Event.Mark { view: me, text: input_string(text) }) }
+    }
+}
+
+@c_fn("keel_unmark")
+pub fn unmark(me: Obj, _cmd: Sel) {
+    provide { std.Unsafe } {
+        provide { std.sys.Host, Mac, Hidden } { post(Event.Mark { view: me, text: "" }) }
+    }
+}
+
+@c_fn("keel_has_marked")
+pub fn has_marked(me: Obj, _cmd: Sel) -> bool {
+    provide { std.Unsafe } {
+        provide { Mac } { is_composing(me) }
+    }
+}
+
+@c_fn("keel_marked_range")
+pub fn marked_range(me: Obj, _cmd: Sel) -> Range {
+    provide { std.Unsafe } {
+        provide { Mac } {
+            let len = ask(0u64) { a =>
+                match a.by_view(me) {
+                    .Some(i) => std.utf16.utf8_to_utf16(a.wins[i].ed.marked).len()
+                    .None => 0
+                }
+            }
+            Range { at: if len == 0 { NOT_FOUND } else { 0 }, len }
+        }
+    }
+}
+
+@c_fn("keel_selected_range")
+pub fn selected_range(_me: Obj, _cmd: Sel) -> Range { Range { at: 0, len: 0 } }
+
+@c_fn("keel_substring")
+pub fn substring(_me: Obj, _cmd: Sel, move _r: Range, _actual: u64) -> Option<Obj> { .None }
+
+@c_fn("keel_mark_attributes")
+pub fn mark_attributes(_me: Obj, _cmd: Sel) -> Obj {
+    provide { std.Unsafe } {
+        provide { Mac } { ns_array([]) }
+    }
+}
+
+/// Where the candidate window should sit: at the cursor.
+@c_fn("keel_first_rect")
+pub fn first_rect(me: Obj, _cmd: Sel, move _r: Range, _actual: u64) -> Rect {
+    provide { std.Unsafe } {
+        provide { Mac } {
+            let zero = Rect.new(0.0, 0.0, 0.0, 0.0)
+            let .Some(w) = Vw.window(me) else { return zero }
+            let r = ask(zero) { a =>
+                match a.by_view(me) {
+                    .Some(i) => a.wins[i].ed.cursor_rect
+                    .None => zero
+                }
+            }
+            Ak.rect_to_screen(w, Vw.rect_to(me, r, .None))
+        }
+    }
+}
+
+@c_fn("keel_index_at")
+pub fn index_at(_me: Obj, _cmd: Sel, move _p: Point) -> u64 { 0 }
+
+@c_fn("keel_plain_key")
+pub fn plain_key(me: Obj, _cmd: Sel, _wanted: Sel) {
+    provide { std.Unsafe } {
+        provide { std.sys.Host, Mac, Hidden } { post(Event.PlainKey { view: me }) }
+    }
+}
+
+// MARK: the delegate
+
+/// True when `name` was one of the delegate's.
+priv fn delegate_did(me: Obj, name: str, arg: Option<Obj>) -> bool needs { Mac, Hidden, std.Unsafe, std.sys.Fs, std.sys.Env, std.sys.Stdio } {
+    if name == "applicationWillFinishLaunching:" { post(Event.WillLaunch) }
+    else if name == "applicationDidFinishLaunching:" { post(Event.Launched) }
+    else if name == "openFolderPanel:" { post(Event.PickFolder { place: .Window }) }
+    // The menu's New Tab, and the "+" in the tab bar.
+    else if name == "newTab:" || name == "newWindowForTab:" { post(Event.PickFolder { place: .Tab }) }
+    else if name == "clearRecent:" { post(Event.ClearRecent) }
+    else if name == "menuNeedsUpdate:" { if arg is .Some(m) { fill_recent_menu(m, me) } }
+    else if name == "openRecent:" {
+        let .Some(item) = arg else { return true }
+        let path: Option<str> = match Ak.represented(item) {
+            .Some(o) => string_in(o)
+            .None => .None
+        }
+        post(Event.OpenRecent { path: path ?? "" })
+    } else if name.starts_with("window") {
+        let .Some(n) = arg else { return true }
+        let .Some(window) = Ns.sender(n) else { return true }
+        if name == "windowWillClose:" { post(Event.WillClose { window }) }
+        else if name == "windowDidBecomeKey:" { post(Event.BecameKey { window }) }
+        else if name == "windowDidChangeBackingProperties:" { post(Event.ScaleChanged { window }) }
+        else { post(Event.Changed { window }) }
+    } else {
+        return false
+    }
+    true
+}
+
+@c_fn("keel_layout_changed")
+pub fn layout_changed(_me: Obj, _cmd: Sel, _path: Option<Obj>, window: Option<Obj>, _change: Option<Obj>, _ctx: u64) {
+    provide { std.Unsafe } {
+        provide { std.sys.Host, Mac, Hidden } { if window is .Some(w) { post(Event.Changed { window: w }) } }
+    }
+}
+
+@c_fn("keel_open_urls")
+pub fn open_urls(_me: Obj, _cmd: Sel, _app: Obj, urls: Obj) {
+    provide { std.Unsafe } {
+        provide { std.sys.Host, Mac, Hidden } { post(Event.Open { targets: url_targets(urls) }) }
+    }
+}
+
+@c_fn("keel_reopen")
+pub fn reopen(_me: Obj, _cmd: Sel, _app: Obj, _visible: bool) -> bool { true }
+
+@c_fn("keel_dock_menu")
+pub fn dock_menu(me: Obj, _cmd: Sel, _app: Obj) -> Obj {
+    provide { std.Unsafe } {
+        provide { Mac } { recent_dock_menu(me) }
+    }
+}
+
+@c_fn("keel_should_quit")
+pub fn should_quit(_me: Obj, _cmd: Sel, _app: Obj) -> u64 {
+    provide { std.Unsafe } {
+        provide { std.sys.Host, Mac, Hidden } {
+            let (app_box, _) = boxes()
+            let app = match move std.hot.try_box_claim<App>(app_box) {
+                .Claimed(a) => a
+                // Something is mid-change. Cancel; the user can ask again.
+                .Busy | .Invalid => return 0
+            }
+            let answer = app.should_quit()
+            std.hot.box_put<App>(app_box, move app)
+            pump()
+            answer
+        }
+    }
+}

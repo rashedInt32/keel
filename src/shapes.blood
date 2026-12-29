@@ -1,0 +1,140 @@
+/// Box, block and powerline shapes drawn by hand, so they always fill the cell. Font glyphs for
+/// these leave gaps when the cell is taller than the font's line.
+namespace keel
+
+pub fn is_shape(code: u32) -> bool {
+    (code >= 0x2500 && code <= 0x259f) || (code >= 0xe0b0 && code <= 0xe0bf)
+}
+
+/// The cell being drawn into: its left edge, its size, the line width, and where the middle
+/// lines start.
+@derive(Copy) priv struct Tile { ctx: Obj, x: f64, w: f64, h: f64, t: f64, cx: f64, cy: f64 }
+
+/// The width of a border line, and how far a cell's middle lines sit from its low edges.
+pub fn line_width(scale: f64) -> f64 { (scale.round() / scale).max(1.0 / scale) }
+pub fn line_at(cell: f64, scale: f64) -> f64 { ((cell - line_width(scale)) / 2.0 * scale).round() / scale }
+
+priv fn Tile.fill(q: Tile, x: f64, y: f64, w: f64, h: f64) needs { Mac } { Cg.fill_rect(q.ctx, Rect.new(x, y, w, h)) }
+
+/// A horizontal line from `a` to `b`, `k` line widths thick.
+priv fn Tile.across(q: Tile, a: f64, b: f64, k: f64) needs { Mac } {
+    let th = k * q.t
+    q.fill(a, q.cy - (th - q.t) / 2.0, b - a, th)
+}
+
+/// A vertical line from `a` to `b`, `k` line widths thick.
+priv fn Tile.down(q: Tile, a: f64, b: f64, k: f64) needs { Mac } {
+    let th = k * q.t
+    q.fill(q.cx - (th - q.t) / 2.0, a, th, b - a)
+}
+
+priv fn Tile.triangle(q: Tile, a: (f64, f64), b: (f64, f64), c: (f64, f64)) needs { Mac } {
+    Cg.move_to(q.ctx, a.0, a.1)
+    Cg.line_to(q.ctx, b.0, b.1)
+    Cg.line_to(q.ctx, c.0, c.1)
+    Cg.close_path(q.ctx)
+    Cg.fill_path(q.ctx)
+}
+
+/// A rounded corner: from the edge at `from_y` to the side `dir` points at.
+priv fn Tile.corner(q: Tile, from_y: f64, dir: f64) needs { Mac } {
+    let mx = q.cx + q.t / 2.0
+    let my = q.cy + q.t / 2.0
+    let r = q.w / 2.0
+    let sy = if from_y < my { -1.0 } else { 1.0 }
+    Cg.set_line_width(q.ctx, q.t)
+    Cg.move_to(q.ctx, mx, from_y)
+    Cg.line_to(q.ctx, mx, my + sy * r)
+    // A true quarter circle of radius r, so a rounded float can be cut to match it.
+    Cg.arc_to(q.ctx, mx, my, mx + dir * r, my, r)
+    Cg.line_to(q.ctx, if dir > 0.0 { q.x + q.w } else { q.x }, my)
+    Cg.stroke_path(q.ctx)
+}
+
+/// Half an ellipse two cells wide, cut to the cell.
+priv fn Tile.bulge(q: Tile, from_x: f64) needs { Mac } {
+    Cg.save(q.ctx)
+    Cg.clip_rect(q.ctx, Rect.new(q.x, 0.0, q.w, q.h))
+    Cg.fill_ellipse(q.ctx, Rect.new(from_x, 0.0, 2.0 * q.w, q.h))
+    Cg.restore(q.ctx)
+}
+
+/// Draws `code` in the cell at `x`. False when the font has to.
+pub fn Raster.draw_shape(mut r: Raster, ctx: Obj, code: u32, x: f64, fg: i64) -> bool needs { Mac } {
+    let w = r.cell_w
+    let h = r.cell_h
+    let q = Tile { ctx, x, w, h, t: line_width(r.scale), cx: x + line_at(w, r.scale), cy: line_at(h, r.scale) }
+    let color = r.color(fg)
+    Cg.set_fill(ctx, color)
+    Cg.set_stroke(ctx, color)
+    let right = x + w
+    let low: (f64, f64) = (x, 0.0)
+    let low_r: (f64, f64) = (right, 0.0)
+    let high: (f64, f64) = (x, h)
+    let high_r: (f64, f64) = (right, h)
+    match code {
+        0x2500 => q.across(x, right, 1.0)
+        0x2501 => q.across(x, right, 2.0)
+        0x2502 => q.down(0.0, h, 1.0)
+        0x2503 => q.down(0.0, h, 2.0)
+        0x250c => {
+            q.across(q.cx, right, 1.0)
+            q.down(0.0, q.cy + q.t, 1.0)
+        }
+        0x2510 => {
+            q.across(x, q.cx + q.t, 1.0)
+            q.down(0.0, q.cy + q.t, 1.0)
+        }
+        0x2514 => {
+            q.across(q.cx, right, 1.0)
+            q.down(q.cy, h, 1.0)
+        }
+        0x2518 => {
+            q.across(x, q.cx + q.t, 1.0)
+            q.down(q.cy, h, 1.0)
+        }
+        0x251c => {
+            q.down(0.0, h, 1.0)
+            q.across(q.cx, right, 1.0)
+        }
+        0x2524 => {
+            q.down(0.0, h, 1.0)
+            q.across(x, q.cx + q.t, 1.0)
+        }
+        0x252c => {
+            q.across(x, right, 1.0)
+            q.down(0.0, q.cy + q.t, 1.0)
+        }
+        0x2534 => {
+            q.across(x, right, 1.0)
+            q.down(q.cy, h, 1.0)
+        }
+        0x253c => {
+            q.across(x, right, 1.0)
+            q.down(0.0, h, 1.0)
+        }
+        0x256d => q.corner(0.0, 1.0)
+        0x256e => q.corner(0.0, -1.0)
+        0x256f => q.corner(h, -1.0)
+        0x2570 => q.corner(h, 1.0)
+        0x2580 => q.fill(x, h / 2.0, w, h / 2.0)
+        0x2581 | 0x2582 | 0x2583 | 0x2584 | 0x2585 | 0x2586 | 0x2587 =>
+            q.fill(x, 0.0, w, h * (code - 0x2580).to_f64() / 8.0)
+        0x2588 => q.fill(x, 0.0, w, h)
+        0x2589 | 0x258a | 0x258b | 0x258c | 0x258d | 0x258e | 0x258f =>
+            q.fill(x, 0.0, w * (0x2590 - code).to_f64() / 8.0, h)
+        0x2590 => q.fill(x + w / 2.0, 0.0, w / 2.0, h)
+        0x2594 => q.fill(x, h * 7.0 / 8.0, w, h / 8.0)
+        0x2595 => q.fill(x + w * 7.0 / 8.0, 0.0, w / 8.0, h)
+        0xe0b0 => q.triangle(low, (right, h / 2.0), high)
+        0xe0b2 => q.triangle(low_r, (x, h / 2.0), high_r)
+        0xe0b4 => q.bulge(x - w)
+        0xe0b6 => q.bulge(x)
+        0xe0b8 => q.triangle(low, low_r, high)
+        0xe0ba => q.triangle(low, low_r, high_r)
+        0xe0bc => q.triangle(high, high_r, low)
+        0xe0be => q.triangle(high, high_r, low_r)
+        _ => return false
+    }
+    true
+}

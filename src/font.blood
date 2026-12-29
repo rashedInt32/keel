@@ -1,0 +1,80 @@
+/// Fonts come from nvim's `guifont`. Keel has no font setting of its own.
+namespace keel
+
+@derive(Eq)
+pub struct FontSpec { pub name: str, pub size: f64, pub bold: bool = false, pub italic: bool = false }
+
+/// Used only while `guifont` is empty.
+pub const DEFAULT_FONT: str = "JetBrainsMono Nerd Font"
+pub const DEFAULT_SIZE: f64 = 20.0
+pub const MIN_SIZE: f64 = 6.0
+pub const MAX_SIZE: f64 = 72.0
+
+/// The guifont string that selects this font again.
+pub fn FontSpec.guifont(f: FontSpec) -> str {
+    let s = "${f.name}:h"
+    if f.size == f.size.round() { s.push("${f.size.to_i64()}") } else { s.push(std.text.fmt_f64_fixed(f.size, 1)) }
+    if f.bold { s.push(":b") }
+    if f.italic { s.push(":i") }
+    s
+}
+
+/// "Name:h20:b,Other Name:h18" -> specs, in order. Underscores stand for spaces.
+pub fn parse_guifont(s: str) -> Vec<FontSpec> {
+    let out: Vec<FontSpec> = []
+    for part in s.split(",") {
+        let fields = part.split(":")
+        let name = fields[0].trim().replace("_", " ")
+        if name.is_empty() { continue }
+        let f = FontSpec { name: move name, size: DEFAULT_SIZE }
+        for i in 1..fields.len() {
+            let field = fields[i].trim()
+            if field.starts_with("h") {
+                if (try std.num.parse_f64(field[1..])).ok() is .Some(v) {
+                    if v.is_finite() { f.size = v.clamp(MIN_SIZE, MAX_SIZE) }
+                }
+            }
+            if field == "b" { f.bold = true }
+            if field == "i" { f.italic = true }
+        }
+        out.push(move f)
+    }
+    out
+}
+
+/// Letters and digits only, in lower case: how two font names are compared.
+priv fn plain_name(s: str) -> str needs { Mac } {
+    let out = ""
+    for c in text_of(Ns.lower(ns(s))).chars() {
+        if c >= 128 || std.text.is_alphanumeric(c) { out.push(std.text.from_scalar(c)) }
+    }
+    out
+}
+
+/// CoreText hands back Helvetica for a name it does not know. Check that it really matched.
+pub fn font_exists(name: str) -> bool needs { Mac } {
+    let want = plain_name(name)
+    if want.is_empty() { return false }
+    let f = Ct.create_font(ns(name), 12.0, .None)
+    defer Rt.release(f)
+    for got in [Ct.copy_family(f), Ct.copy_full(f), Ct.copy_postscript(f)] {
+        if plain_name(text_of(Rt.autorelease(got))) == want { return true }
+    }
+    false
+}
+
+/// First installed font in `guifont`. With none, the default name at the size asked for.
+pub fn pick_font(guifont: str) -> FontSpec needs { Mac } {
+    let specs = parse_guifont(guifont)
+    for s in specs {
+        if font_exists(s.name) { return s.clone() }
+    }
+    let name = if font_exists(DEFAULT_FONT) { DEFAULT_FONT } else { "Menlo" }
+    let f = FontSpec { name, size: DEFAULT_SIZE }
+    if specs.len() > 0 {
+        f.size = specs[0].size
+        f.bold = specs[0].bold
+        f.italic = specs[0].italic
+    }
+    f
+}

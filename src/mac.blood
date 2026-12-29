@@ -1,0 +1,593 @@
+/// Every macOS call Keel makes, declared in one place: the Objective-C runtime, AppKit,
+/// QuartzCore, CoreText, CoreGraphics, libdispatch and the few POSIX calls std has no name for.
+///
+/// Ownership follows Cocoa. An operation whose name starts with `new_`, `create_` or `copy_`
+/// hands back a +1 reference the caller releases; every other object is borrowed, and lives as
+/// long as its owner or the current autorelease pool. A layer is owned by the layer it sits in.
+namespace keel
+
+/// An Objective-C object or a CoreFoundation one. `nil` never becomes an `Obj`: an operation
+/// that can answer `nil` says `Option<Obj>`.
+@derive(Copy, Eq) @repr(transparent) pub struct Obj { priv raw: u64 }
+@derive(Copy) @repr(transparent) pub struct Cls { priv raw: u64 }
+@derive(Copy) @repr(transparent) pub struct Sel { priv raw: u64 }
+@derive(Copy) @repr(transparent) pub struct Imp { priv raw: u64 }
+@derive(Copy) @repr(transparent) pub struct Proto { priv raw: u64 }
+@derive(Copy) @repr(transparent) pub struct Pool { priv raw: u64 }
+
+@derive(Copy, Eq, Show) @repr(C) pub struct Point { pub x: f64, pub y: f64 }
+@derive(Copy, Eq, Show) @repr(C) pub struct Size { pub w: f64, pub h: f64 }
+@derive(Copy, Eq, Show) @repr(C) pub struct Rect { pub x: f64, pub y: f64, pub w: f64, pub h: f64 }
+@derive(Copy, Eq) @repr(C) pub struct Range { pub at: u64, pub len: u64 }
+@derive(Copy) @repr(C) pub struct Affine { a: f64, b: f64, c: f64, d: f64, tx: f64, ty: f64 }
+@derive(Copy) @repr(C) pub struct FrameRates { min: f32, max: f32, preferred: f32 }
+
+pub fn Rect.new(x: f64, y: f64, w: f64, h: f64) -> Rect { Rect { x, y, w, h } }
+pub fn Rect.max_y(r: Rect) -> f64 { r.y + r.h }
+pub fn Rect.mid_y(r: Rect) -> f64 { r.y + r.h / 2.0 }
+/// As `CGRectContainsPoint`: the low edges are inside, the high ones are not.
+pub fn Rect.holds(r: Rect, p: Point) -> bool {
+    p.x >= r.x && p.x < r.x + r.w && p.y >= r.y && p.y < r.y + r.h
+}
+/// `NSNotFound`.
+pub const NOT_FOUND: u64 = 0x7fff_ffff_ffff_ffff
+
+/// The Objective-C runtime.
+pub extern service Rt {
+    fn get_class(name: std.ffi.CStr) -> Option<Cls> = "objc_getClass"
+    fn sel(name: std.ffi.CStr) -> Sel = "sel_registerName"
+    fn sel_name(s: Sel) -> std.ffi.CStr = "sel_getName"
+    fn protocol(name: std.ffi.CStr) -> Option<Proto> = "objc_getProtocol"
+    /// `extra` bytes come along with the class, zeroed, for its owner's use.
+    fn allocate(sup: Cls, name: std.ffi.CStr, extra: u64) -> Option<Cls> = "objc_allocateClassPair"
+    fn register(c: Cls) = "objc_registerClassPair"
+    fn add_method(c: Cls, s: Sel, f: Imp, types: std.ffi.CStr) -> bool = "class_addMethod"
+    fn add_protocol(c: Cls, p: Proto) -> bool = "class_addProtocol"
+    /// A class as the object it also is.
+    fn class_object(c: Cls) -> Obj = "objc_retain"
+    fn class_extra(c: Cls) -> std.ffi.MutPtr<u64> = "object_getIndexedIvars"
+    fn retain(o: Obj) -> Obj = "objc_retain"
+    fn release(o: Obj) = "objc_release"
+    fn autorelease(o: Obj) -> Obj = "objc_autorelease"
+    fn pool_push() -> Option<Pool> = "objc_autoreleasePoolPush"
+    fn pool_pop(p: Pool) = "objc_autoreleasePoolPop"
+    /// The one untyped send, for a class looked up by name at run time.
+    fn send_obj(o: Cls, s: Sel, a: Obj) -> Option<Obj> = "objc_msgSend"
+}
+
+/// Foundation.
+pub extern service Ns {
+    @objc("alloc") fn alloc(c: Cls) -> Obj
+    @objc("init") fn new_init(o: Obj) -> Obj
+    @objc("new") fn new_obj(c: Cls) -> Obj
+    @objc("isKindOfClass:") fn is_kind(o: Obj, c: Cls) -> bool
+    @objc("respondsToSelector:") fn responds(o: Cls, s: Sel) -> bool
+    @objc("setValue:forKey:") fn set_value(o: Obj, v: Obj, key: Obj)
+
+    @objc_class("NSString") fn string_cls() -> Cls
+    @objc("UTF8String") fn utf8(o: Obj) -> Option<std.ffi.CStr>
+    @objc("string") fn attr_text(o: Obj) -> Obj
+    @objc("lowercaseString") fn lower(o: Obj) -> Obj
+    @objc("uppercaseString") fn upper(o: Obj) -> Obj
+    @objc("stringByAbbreviatingWithTildeInPath") fn tilde(o: Obj) -> Obj
+    @objc_class("NSAttributedString") fn attributed_cls() -> Cls
+    @objc("initWithString:attributes:") fn new_attributed(o: Obj, s: Obj, attrs: Obj) -> Obj
+    @objc("size") fn attributed_size(o: Obj) -> Size
+
+    @objc_class("NSNumber") fn number_cls() -> Cls
+    @objc("numberWithLongLong:") fn number(c: Cls, v: i64) -> Obj
+    @objc("numberWithDouble:") fn number_f(c: Cls, v: f64) -> Obj
+    @objc("numberWithBool:") fn number_b(c: Cls, v: bool) -> Obj
+    @objc("longLongValue") fn int_value(o: Obj) -> i64
+    @objc_class("NSNull") fn null_cls() -> Cls
+    @objc("null") fn null(c: Cls) -> Obj
+
+    @objc_class("NSArray") fn array_cls() -> Cls
+    @objc_class("NSMutableArray") fn mut_array_cls() -> Cls
+    @objc("array") fn array(c: Cls) -> Obj
+    @objc("addObject:") fn array_add(o: Obj, v: Obj)
+    @objc("count") fn count(o: Obj) -> u64
+    @objc("objectAtIndex:") fn at(o: Obj, i: u64) -> Obj
+    @objc_class("NSMutableDictionary") fn mut_dict_cls() -> Cls
+    @objc("dictionary") fn dict(c: Cls) -> Obj
+    @objc("setObject:forKey:") fn dict_set(o: Obj, v: Obj, key: Obj)
+
+    @objc_class("NSURL") fn url_cls() -> Cls
+    @objc("isFileURL") fn is_file_url(o: Obj) -> bool
+    @objc("path") fn url_path(o: Obj) -> Option<Obj>
+    @objc("URL") fn panel_url(o: Obj) -> Option<Obj>
+    @objc("fileURLWithPath:") fn file_url(c: Cls, p: Obj) -> Obj
+
+    @objc_class("NSUserDefaults") fn defaults_cls() -> Cls
+    @objc("standardUserDefaults") fn defaults(c: Cls) -> Obj
+    @objc("initWithSuiteName:") fn new_suite(o: Obj, name: Obj) -> Obj
+    @objc("removePersistentDomainForName:") fn remove_domain(o: Obj, name: Obj)
+    @objc("registerDefaults:") fn register_defaults(o: Obj, d: Obj)
+    @objc("arrayForKey:") fn stored_array(o: Obj, key: Obj) -> Option<Obj>
+    @objc("stringForKey:") fn stored_string(o: Obj, key: Obj) -> Option<Obj>
+    @objc("setObject:forKey:") fn store(o: Obj, v: Obj, key: Obj)
+    @objc("removeObjectForKey:") fn unstore(o: Obj, key: Obj)
+
+    @objc("performSelectorOnMainThread:withObject:waitUntilDone:")
+    fn perform_later(o: Obj, s: Sel, arg: Option<Obj>, wait: bool)
+    @objc("addObserver:forKeyPath:options:context:")
+    fn observe(o: Obj, who: Obj, key: Obj, options: u64, ctx: Option<std.ffi.Ptr<u8>>)
+    @objc("removeObserver:forKeyPath:") fn unobserve(o: Obj, who: Obj, key: Obj)
+    /// Whom a notification is about.
+    @objc("object") fn sender(o: Obj) -> Option<Obj>
+    @objc_class("NSRunLoop") fn run_loop_cls() -> Cls
+    @objc("mainRunLoop") fn main_loop(c: Cls) -> Obj
+    @c_symbol("NSRunLoopCommonModes") fn common_modes() -> std.ffi.Ptr<Obj>
+}
+
+/// AppKit: the application, windows, menus and panels.
+pub extern service Ak {
+    @objc_class("NSApplication") fn app_cls() -> Cls
+    @objc("sharedApplication") fn app(c: Cls) -> Obj
+    @objc("setDelegate:") fn set_delegate(o: Obj, d: Option<Obj>)
+    @objc("setActivationPolicy:") fn set_policy(o: Obj, p: i64) -> bool
+    @objc("run") fn run(o: Obj)
+    @objc("terminate:") fn terminate(o: Obj, from: Option<Obj>)
+    @objc("replyToApplicationShouldTerminate:") fn reply_terminate(o: Obj, yes: bool)
+    @objc("activateIgnoringOtherApps:") fn activate(o: Obj, force: bool)
+    @objc("keyWindow") fn key_window(o: Obj) -> Option<Obj>
+    @objc("mainMenu") fn main_menu(o: Obj) -> Option<Obj>
+    @objc("setMainMenu:") fn set_main_menu(o: Obj, m: Obj)
+    @objc("setWindowsMenu:") fn set_windows_menu(o: Obj, m: Obj)
+    @objc_class("NSObject") fn object_cls() -> Cls
+    fn beep() = "NSBeep"
+
+    @objc_class("NSWindow") fn window_cls() -> Cls
+    @objc("initWithContentRect:styleMask:backing:defer:")
+    fn new_window(o: Obj, move r: Rect, style: u64, backing: u64, later: bool) -> Obj
+    @objc("setTitlebarAppearsTransparent:") fn set_clear_titlebar(o: Obj, v: bool)
+    @objc("setTitleVisibility:") fn set_title_visibility(o: Obj, v: i64)
+    @objc("setTitle:") fn set_title(o: Obj, s: Obj)
+    @objc("setReleasedWhenClosed:") fn set_released_when_closed(o: Obj, v: bool)
+    @objc("setTabbingIdentifier:") fn set_tabbing_id(o: Obj, s: Obj)
+    @objc("setContentView:") fn set_content_view(o: Obj, v: Obj)
+    @objc("setBackgroundColor:") fn set_window_bg(o: Obj, c: Obj)
+    @objc("setOpaque:") fn set_opaque(o: Obj, v: bool)
+    @objc("isOpaque") fn is_opaque(o: Obj) -> bool
+    @objc("setFrameUsingName:") fn use_frame_name(o: Obj, s: Obj) -> bool
+    @objc("setFrameAutosaveName:") fn set_autosave_name(o: Obj, s: Obj) -> bool
+    @objc("center") fn center(o: Obj)
+    @objc("frame") fn frame(o: Obj) -> Rect
+    @objc("contentLayoutRect") fn content_layout_rect(o: Obj) -> Rect
+    @objc("standardWindowButton:") fn window_button(o: Obj, kind: u64) -> Option<Obj>
+    @objc("isMiniaturized") fn is_miniaturized(o: Obj) -> bool
+    @objc("deminiaturize:") fn deminiaturize(o: Obj, from: Option<Obj>)
+    @objc("makeKeyAndOrderFront:") fn make_key(o: Obj, from: Option<Obj>)
+    @objc("orderFrontRegardless") fn order_front(o: Obj)
+    @objc("makeFirstResponder:") fn make_first_responder(o: Obj, v: Obj) -> bool
+    @objc("firstResponder") fn first_responder(o: Obj) -> Option<Obj>
+    @objc("attachedSheet") fn attached_sheet(o: Obj) -> Option<Obj>
+    @objc("endSheet:") fn end_sheet(o: Obj, s: Obj)
+    @objc("close") fn close(o: Obj)
+    @objc("isDocumentEdited") fn is_edited(o: Obj) -> bool
+    @objc("setDocumentEdited:") fn set_edited(o: Obj, v: bool)
+    @objc("backingScaleFactor") fn backing_scale(o: Obj) -> f64
+    @objc("addTabbedWindow:ordered:") fn add_tab(o: Obj, w: Obj, order: i64)
+    @objc("tabbedWindows") fn tabs(o: Obj) -> Option<Obj>
+    @objc("windowNumber") fn window_number(o: Obj) -> i64
+    @objc("invalidateShadow") fn invalidate_shadow(o: Obj)
+    @objc("setAppearance:") fn set_appearance(o: Obj, a: Option<Obj>)
+    @objc("setContentSize:") fn set_content_size(o: Obj, move s: Size)
+    @objc("convertRectToScreen:") fn rect_to_screen(o: Obj, move r: Rect) -> Rect
+    @objc("isKeyWindow") fn is_key(o: Obj) -> bool
+    @objc("isVisible") fn is_visible(o: Obj) -> bool
+    @objc_class("NSScreen") fn screen_cls() -> Cls
+    @objc("mainScreen") fn main_screen(c: Cls) -> Option<Obj>
+
+    @objc_class("NSColor") fn color_cls() -> Cls
+    @objc("colorWithCGColor:") fn color_of(c: Cls, cg: Obj) -> Option<Obj>
+    @objc("clearColor") fn clear_color(c: Cls) -> Obj
+    @objc("whiteColor") fn white_color(c: Cls) -> Obj
+    @objc_class("NSAppearance") fn appearance_cls() -> Cls
+    @objc("appearanceNamed:") fn appearance(c: Cls, name: Obj) -> Option<Obj>
+    @objc_class("NSFont") fn font_cls() -> Cls
+    @objc("systemFontOfSize:weight:") fn system_font(c: Cls, size: f64, weight: f64) -> Obj
+
+    @objc_class("NSAlert") fn alert_cls() -> Cls
+    @objc("setAlertStyle:") fn set_alert_style(o: Obj, s: u64)
+    @objc("setMessageText:") fn set_message(o: Obj, s: Obj)
+    @objc("setInformativeText:") fn set_info(o: Obj, s: Obj)
+    @objc("addButtonWithTitle:") fn add_button(o: Obj, s: Obj) -> Obj
+    @objc("beginSheetModalForWindow:completionHandler:") fn begin_sheet(o: Obj, w: Obj, done: std.ffi.Ptr<Block>)
+
+    @objc_class("NSOpenPanel") fn open_panel_cls() -> Cls
+    @objc("openPanel") fn open_panel(c: Cls) -> Obj
+    @objc("setCanChooseDirectories:") fn panel_dirs(o: Obj, v: bool)
+    @objc("setCanChooseFiles:") fn panel_files(o: Obj, v: bool)
+    @objc("setAllowsMultipleSelection:") fn panel_many(o: Obj, v: bool)
+    @objc("setPrompt:") fn panel_prompt(o: Obj, s: Obj)
+    @objc("setMessage:") fn panel_message(o: Obj, s: Obj)
+    @objc("runModal") fn run_modal(o: Obj) -> i64
+
+    @objc_class("NSMenu") fn menu_cls() -> Cls
+    @objc_class("NSMenuItem") fn item_cls() -> Cls
+    @objc("initWithTitle:") fn new_menu(o: Obj, s: Obj) -> Obj
+    @objc("initWithTitle:action:keyEquivalent:") fn new_item(o: Obj, s: Obj, a: Option<Sel>, key: Obj) -> Obj
+    @objc("separatorItem") fn separator(c: Cls) -> Obj
+    @objc("addItem:") fn add_item(o: Obj, i: Obj)
+    @objc("numberOfItems") fn item_count(o: Obj) -> i64
+    @objc("removeAllItems") fn remove_items(o: Obj)
+    @objc("setSubmenu:") fn set_submenu(o: Obj, m: Obj)
+    @objc("setTarget:") fn set_target(o: Obj, t: Obj)
+    @objc("setKeyEquivalentModifierMask:") fn set_key_mask(o: Obj, m: u64)
+    @objc("setRepresentedObject:") fn set_represented(o: Obj, v: Obj)
+    @objc("representedObject") fn represented(o: Obj) -> Option<Obj>
+    @objc("setToolTip:") fn set_tooltip(o: Obj, s: Obj)
+    @objc("setImage:") fn set_image(o: Obj, i: Option<Obj>)
+    @objc("performKeyEquivalent:") fn menu_key(o: Obj, e: Obj) -> bool
+    @objc_class("NSImage") fn image_cls() -> Cls
+    @objc("imageNamed:") fn image_named(c: Cls, s: Obj) -> Option<Obj>
+    @objc("setSize:") fn set_image_size(o: Obj, move s: Size)
+
+    @objc_class("NSPasteboard") fn pasteboard_cls() -> Cls
+    @objc("generalPasteboard") fn pasteboard(c: Cls) -> Obj
+    @objc("stringForType:") fn pasteboard_text(o: Obj, kind: Obj) -> Option<Obj>
+    @objc("draggingPasteboard") fn dragging_pasteboard(o: Obj) -> Obj
+    @objc("readObjectsForClasses:options:") fn read_objects(o: Obj, classes: Obj, options: Obj) -> Option<Obj>
+    @c_symbol("NSPasteboardTypeString") fn type_string() -> std.ffi.Ptr<Obj>
+    @c_symbol("NSPasteboardTypeFileURL") fn type_file_url() -> std.ffi.Ptr<Obj>
+    @c_symbol("NSPasteboardURLReadingFileURLsOnlyKey") fn file_urls_only() -> std.ffi.Ptr<Obj>
+    @c_symbol("NSFontAttributeName") fn attr_font() -> std.ffi.Ptr<Obj>
+    @c_symbol("NSForegroundColorAttributeName") fn attr_color() -> std.ffi.Ptr<Obj>
+    @c_symbol("NSUnderlineStyleAttributeName") fn attr_underline() -> std.ffi.Ptr<Obj>
+    @c_symbol("NSAppearanceNameAqua") fn aqua() -> std.ffi.Ptr<Obj>
+    @c_symbol("NSAppearanceNameDarkAqua") fn dark_aqua() -> std.ffi.Ptr<Obj>
+    @c_symbol("NSImageNameFolder") fn folder_image() -> std.ffi.Ptr<Obj>
+    @objc_class("NSWorkspace") fn workspace_cls() -> Cls
+    @objc("sharedWorkspace") fn workspace(c: Cls) -> Obj
+    @objc("accessibilityDisplayShouldReduceMotion") fn reduce_motion(o: Obj) -> bool
+}
+
+/// AppKit views and events.
+pub extern service Vw {
+    @objc_class("NSView") fn view_cls() -> Cls
+    @objc("initWithFrame:") fn new_view(o: Obj, move r: Rect) -> Obj
+    @objc("setLayer:") fn set_layer(o: Obj, l: Obj)
+    @objc("setWantsLayer:") fn set_wants_layer(o: Obj, v: bool)
+    @objc("bounds") fn bounds(o: Obj) -> Rect
+    @objc("frame") fn frame(o: Obj) -> Rect
+    @objc("window") fn window(o: Obj) -> Option<Obj>
+    @objc("convertRect:toView:") fn rect_to(o: Obj, move r: Rect, v: Option<Obj>) -> Rect
+    @objc("convertPoint:fromView:") fn point_from(o: Obj, move p: Point, v: Option<Obj>) -> Point
+    @objc("registerForDraggedTypes:") fn accept_drops(o: Obj, types: Obj)
+    @objc("interpretKeyEvents:") fn interpret(o: Obj, events: Obj)
+    @objc("keyDown:") fn key_down(o: Obj, e: Obj)
+    @objc_super("setFrameSize:") fn super_set_frame_size(o: Obj, c: Cls, move s: Size)
+    @objc_super("viewDidMoveToWindow") fn super_did_move(o: Obj, c: Cls)
+
+    @objc("displayLinkWithTarget:selector:") fn display_link(o: Obj, t: Obj, s: Sel) -> Obj
+    @objc("setPreferredFrameRateRange:") fn link_rates(o: Obj, move r: FrameRates)
+    @objc("addToRunLoop:forMode:") fn link_add(o: Obj, loop_: Obj, mode: Obj)
+    @objc("setPaused:") fn link_pause(o: Obj, v: bool)
+    @objc("timestamp") fn link_time(o: Obj) -> f64
+    @objc("invalidate") fn link_end(o: Obj)
+
+    @objc_class("NSEvent") fn event_cls() -> Cls
+    @objc("type") fn event_type(o: Obj) -> u64
+    @objc("modifierFlags") fn modifiers(o: Obj) -> u64
+    @objc("keyCode") fn key_code(o: Obj) -> u16
+    @objc("characters") fn characters(o: Obj) -> Option<Obj>
+    @objc("charactersIgnoringModifiers") fn plain_characters(o: Obj) -> Option<Obj>
+    @objc("locationInWindow") fn location(o: Obj) -> Point
+    @objc("buttonNumber") fn button(o: Obj) -> i64
+    @objc("hasPreciseScrollingDeltas") fn precise(o: Obj) -> bool
+    @objc("scrollingDeltaY") fn delta_y(o: Obj) -> f64
+    @objc("phase") fn phase(o: Obj) -> u64
+    @objc("keyEventWithType:location:modifierFlags:timestamp:windowNumber:context:characters:charactersIgnoringModifiers:isARepeat:keyCode:")
+    fn key_event(
+        c: Cls, kind: u64, move at: Point, mods: u64, time: f64, win: i64, ctx: Option<Obj>,
+        chars: Obj, plain: Obj, again: bool, code: u16,
+    ) -> Option<Obj>
+}
+
+/// QuartzCore.
+pub extern service Ca {
+    @objc_class("CALayer") fn layer_cls() -> Cls
+    @objc_class("CATextLayer") fn text_cls() -> Cls
+    @objc_class("CAShapeLayer") fn shape_cls() -> Cls
+    @objc("layer") fn layer(c: Cls) -> Obj
+    @objc("addSublayer:") fn add(o: Obj, l: Obj)
+    @objc("insertSublayer:below:") fn insert_below(o: Obj, l: Obj, other: Obj)
+    @objc("removeFromSuperlayer") fn remove(o: Obj)
+    @objc("sublayers") fn sublayers(o: Obj) -> Option<Obj>
+    @objc("lastObject") fn last(o: Obj) -> Option<Obj>
+    @objc("setActions:") fn set_actions(o: Obj, d: Obj)
+    @objc("setAnchorPoint:") fn set_anchor(o: Obj, move p: Point)
+    @objc("setPosition:") fn set_position(o: Obj, move p: Point)
+    @objc("setBounds:") fn set_bounds(o: Obj, move r: Rect)
+    @objc("setFrame:") fn set_frame(o: Obj, move r: Rect)
+    @objc("frame") fn frame(o: Obj) -> Rect
+    @objc("setZPosition:") fn set_z(o: Obj, z: f64)
+    @objc("setHidden:") fn set_hidden(o: Obj, v: bool)
+    @objc("isHidden") fn is_hidden(o: Obj) -> bool
+    @objc("setOpaque:") fn set_opaque(o: Obj, v: bool)
+    @objc("isOpaque") fn is_opaque(o: Obj) -> bool
+    @objc("setOpacity:") fn set_opacity(o: Obj, v: f32)
+    @objc("opacity") fn opacity(o: Obj) -> f32
+    @objc("setMasksToBounds:") fn set_clips(o: Obj, v: bool)
+    @objc("setMask:") fn set_mask(o: Obj, m: Option<Obj>)
+    @objc("mask") fn mask(o: Obj) -> Option<Obj>
+    @objc("setContents:") fn set_contents(o: Obj, i: Option<Obj>)
+    @objc("setContentsScale:") fn set_scale(o: Obj, s: f64)
+    @objc("setMagnificationFilter:") fn set_mag_filter(o: Obj, s: Obj)
+    @objc("setBackgroundColor:") fn set_bg(o: Obj, c: Option<Obj>)
+    @objc("backgroundColor") fn bg(o: Obj) -> Option<Obj>
+    @objc("setShadowPath:") fn set_shadow_path(o: Obj, p: Option<Obj>)
+    @objc("setShadowColor:") fn set_shadow_color(o: Obj, c: Obj)
+    @objc("setShadowRadius:") fn set_shadow_radius(o: Obj, r: f64)
+    @objc("setShadowOffset:") fn set_shadow_offset(o: Obj, move s: Size)
+    @objc("setShadowOpacity:") fn set_shadow_opacity(o: Obj, v: f32)
+    @objc("setFilters:") fn set_filters(o: Obj, a: Option<Obj>)
+    @objc("filters") fn filters(o: Obj) -> Option<Obj>
+    @objc("setPath:") fn set_path(o: Obj, p: Obj)
+    @objc("setFillRule:") fn set_fill_rule(o: Obj, s: Obj)
+    @objc("setString:") fn set_string(o: Obj, s: Obj)
+    @objc("setFont:") fn set_font(o: Obj, f: Obj)
+    @objc("setFontSize:") fn set_font_size(o: Obj, s: f64)
+    @objc("setAlignmentMode:") fn set_alignment(o: Obj, s: Obj)
+    @objc("setTruncationMode:") fn set_truncation(o: Obj, s: Obj)
+    @objc("setForegroundColor:") fn set_fg(o: Obj, c: Obj)
+    @objc("renderInContext:") fn render(o: Obj, ctx: Obj)
+    @objc("presentationLayer") fn presentation(o: Obj) -> Option<Obj>
+    @objc("addAnimation:forKey:") fn animate(o: Obj, a: Obj, key: Obj)
+
+    @objc_class("CATransaction") fn txn_cls() -> Cls
+    @objc("begin") fn begin(c: Cls)
+    @objc("commit") fn commit(c: Cls)
+    @objc("setDisableActions:") fn disable_actions(c: Cls, v: bool)
+
+    @objc_class("CABasicAnimation") fn basic_cls() -> Cls
+    @objc("animationWithKeyPath:") fn basic(c: Cls, key: Obj) -> Obj
+    @objc_class("CAAnimationGroup") fn group_cls() -> Cls
+    @objc("animation") fn group(c: Cls) -> Obj
+    @objc("setAnimations:") fn set_animations(o: Obj, a: Obj)
+    @objc("setFromValue:") fn set_from(o: Obj, v: Obj)
+    @objc("setToValue:") fn set_to(o: Obj, v: Obj)
+    @objc("setDuration:") fn set_duration(o: Obj, s: f64)
+    @objc("setTimingFunction:") fn set_timing(o: Obj, t: Obj)
+    @objc_class("CAMediaTimingFunction") fn timing_cls() -> Cls
+    @objc("functionWithName:") fn timing(c: Cls, name: Obj) -> Obj
+    fn now() -> f64 = "CACurrentMediaTime"
+}
+
+/// CoreFoundation, CoreGraphics, ImageIO.
+pub extern service Cg {
+    fn create_string(alloc: Option<Obj>, bytes: [u8], encoding: u32, external: u8) -> Option<Obj> = "CFStringCreateWithBytes"
+    fn create_string16(alloc: Option<Obj>, units: [u16]) -> Obj = "CFStringCreateWithCharacters"
+    fn create_attributed(alloc: Option<Obj>, s: Obj, attrs: Obj) -> Obj = "CFAttributedStringCreate"
+    fn array_len(a: Obj) -> i64 = "CFArrayGetCount"
+    fn array_at(a: Obj, i: i64) -> Obj = "CFArrayGetValueAtIndex"
+    fn dict_get(d: Obj, key: Obj) -> Option<Obj> = "CFDictionaryGetValue"
+    fn create_data(alloc: Option<Obj>, bytes: [u8]) -> Obj = "CFDataCreate"
+
+    @c_symbol("kCGColorSpaceSRGB") fn srgb_name() -> std.ffi.Ptr<Obj>
+    fn create_space(name: Obj) -> Obj = "CGColorSpaceCreateWithName"
+    fn create_color(space: Obj, @ptr parts: [f64]) -> Obj = "CGColorCreate"
+    fn copy_color_alpha(c: Obj, a: f64) -> Obj = "CGColorCreateCopyWithAlpha"
+    fn color_alpha(c: Obj) -> f64 = "CGColorGetAlpha"
+
+    fn create_bitmap(
+        data: Option<std.ffi.MutPtr<u8>>, w: u64, h: u64, bits: u64, row: u64, space: Obj, info: u32,
+    ) -> Option<Obj> = "CGBitmapContextCreate"
+    fn create_image(ctx: Obj) -> Option<Obj> = "CGBitmapContextCreateImage"
+    fn bitmap_data(ctx: Obj) -> Option<std.ffi.Ptr<u8>> = "CGBitmapContextGetData"
+    fn bitmap_row(ctx: Obj) -> u64 = "CGBitmapContextGetBytesPerRow"
+    fn bitmap_height(ctx: Obj) -> u64 = "CGBitmapContextGetHeight"
+    fn scale(ctx: Obj, x: f64, y: f64) = "CGContextScaleCTM"
+    fn smooth_fonts(ctx: Obj, v: bool) = "CGContextSetShouldSmoothFonts"
+    fn text_matrix(ctx: Obj, move m: Affine) = "CGContextSetTextMatrix"
+    fn set_fill(ctx: Obj, c: Obj) = "CGContextSetFillColorWithColor"
+    fn set_stroke(ctx: Obj, c: Obj) = "CGContextSetStrokeColorWithColor"
+    fn set_line_width(ctx: Obj, w: f64) = "CGContextSetLineWidth"
+    fn fill_rect(ctx: Obj, move r: Rect) = "CGContextFillRect"
+    fn fill_ellipse(ctx: Obj, move r: Rect) = "CGContextFillEllipseInRect"
+    fn clip_rect(ctx: Obj, move r: Rect) = "CGContextClipToRect"
+    fn save(ctx: Obj) = "CGContextSaveGState"
+    fn restore(ctx: Obj) = "CGContextRestoreGState"
+    fn move_to(ctx: Obj, x: f64, y: f64) = "CGContextMoveToPoint"
+    fn line_to(ctx: Obj, x: f64, y: f64) = "CGContextAddLineToPoint"
+    fn quad_to(ctx: Obj, cx: f64, cy: f64, x: f64, y: f64) = "CGContextAddQuadCurveToPoint"
+    fn arc_to(ctx: Obj, x1: f64, y1: f64, x2: f64, y2: f64, r: f64) = "CGContextAddArcToPoint"
+    fn close_path(ctx: Obj) = "CGContextClosePath"
+    fn fill_path(ctx: Obj) = "CGContextFillPath"
+    fn stroke_path(ctx: Obj) = "CGContextStrokePath"
+
+    fn create_rect_path(move r: Rect, m: Option<std.ffi.Ptr<Affine>>) -> Obj = "CGPathCreateWithRect"
+    fn create_round_path(move r: Rect, cw: f64, ch: f64, m: Option<std.ffi.Ptr<Affine>>) -> Obj = "CGPathCreateWithRoundedRect"
+    fn create_union(a: Obj, b: Obj, even_odd: bool) -> Obj = "CGPathCreateCopyByUnioningPath"
+    fn create_difference(a: Obj, b: Obj, even_odd: bool) -> Obj = "CGPathCreateCopyBySubtractingPath"
+    fn create_path() -> Obj = "CGPathCreateMutable"
+    fn path_add_rect(p: Obj, m: Option<std.ffi.Ptr<Affine>>, move r: Rect) = "CGPathAddRect"
+    fn path_add_path(p: Obj, m: Option<std.ffi.Ptr<Affine>>, q: Obj) = "CGPathAddPath"
+
+    fn create_provider(data: Obj) -> Option<Obj> = "CGDataProviderCreateWithCFData"
+    fn create_raw_image(
+        w: u64, h: u64, bits: u64, bits_px: u64, row: u64, space: Obj, info: u32, provider: Obj,
+        decode: Option<std.ffi.Ptr<f64>>, smooth: bool, intent: i32,
+    ) -> Option<Obj> = "CGImageCreate"
+    fn create_destination(url: Obj, kind: Obj, n: u64, options: Option<Obj>) -> Option<Obj> = "CGImageDestinationCreateWithURL"
+    fn destination_add(d: Obj, image: Obj, options: Option<Obj>) = "CGImageDestinationAddImage"
+    fn destination_finish(d: Obj) -> bool = "CGImageDestinationFinalize"
+}
+
+/// CoreText.
+pub extern service Ct {
+    fn create_font(name: Obj, size: f64, m: Option<std.ffi.Ptr<Affine>>) -> Obj = "CTFontCreateWithName"
+    fn create_variant(f: Obj, size: f64, m: Option<std.ffi.Ptr<Affine>>, value: u32, mask: u32) -> Option<Obj> = "CTFontCreateCopyWithSymbolicTraits"
+    fn create_descriptor(attrs: Obj) -> Obj = "CTFontDescriptorCreateWithAttributes"
+    fn create_font_with(f: Obj, size: f64, m: Option<std.ffi.Ptr<Affine>>, d: Obj) -> Obj = "CTFontCreateCopyWithAttributes"
+    fn copy_family(f: Obj) -> Obj = "CTFontCopyFamilyName"
+    fn copy_full(f: Obj) -> Obj = "CTFontCopyFullName"
+    fn copy_postscript(f: Obj) -> Obj = "CTFontCopyPostScriptName"
+    fn glyphs_for(f: Obj, @ptr chars: [u16], @ptr mut out: [u16], n: i64) -> bool = "CTFontGetGlyphsForCharacters"
+    fn advances(f: Obj, orient: u32, @ptr glyphs: [u16], @ptr mut out: [Size], n: i64) -> f64 = "CTFontGetAdvancesForGlyphs"
+    fn ascent(f: Obj) -> f64 = "CTFontGetAscent"
+    fn descent(f: Obj) -> f64 = "CTFontGetDescent"
+    fn leading(f: Obj) -> f64 = "CTFontGetLeading"
+    fn x_height(f: Obj) -> f64 = "CTFontGetXHeight"
+    @c_symbol("kCTFontAttributeName") fn attr_font() -> std.ffi.Ptr<Obj>
+    @c_symbol("kCTLigatureAttributeName") fn attr_ligature() -> std.ffi.Ptr<Obj>
+    @c_symbol("kCTFontFeatureSettingsAttribute") fn attr_features() -> std.ffi.Ptr<Obj>
+    @c_symbol("kCTFontOpenTypeFeatureTag") fn feature_tag() -> std.ffi.Ptr<Obj>
+    @c_symbol("kCTFontOpenTypeFeatureValue") fn feature_value() -> std.ffi.Ptr<Obj>
+    fn create_line(s: Obj) -> Obj = "CTLineCreateWithAttributedString"
+    fn runs(line: Obj) -> Obj = "CTLineGetGlyphRuns"
+    fn run_len(r: Obj) -> i64 = "CTRunGetGlyphCount"
+    fn run_attrs(r: Obj) -> Obj = "CTRunGetAttributes"
+    fn run_glyphs(r: Obj, move span: Range, @ptr mut out: [u16]) = "CTRunGetGlyphs"
+    fn run_positions(r: Obj, move span: Range, @ptr mut out: [Point]) = "CTRunGetPositions"
+    fn run_advances(r: Obj, move span: Range, @ptr mut out: [Size]) = "CTRunGetAdvances"
+    fn run_indices(r: Obj, move span: Range, @ptr mut out: [i64]) = "CTRunGetStringIndices"
+    fn draw_glyphs(f: Obj, @ptr glyphs: [u16], @ptr at: [Point], n: u64, ctx: Obj) = "CTFontDrawGlyphs"
+}
+
+/// libdispatch and POSIX.
+pub extern service Px {
+    @c_symbol("_dispatch_main_q") fn main_queue() -> std.ffi.Ptr<u8>
+    @c_symbol("_dispatch_source_type_read") fn on_read() -> std.ffi.Ptr<u8>
+    @c_symbol("_dispatch_source_type_write") fn on_write() -> std.ffi.Ptr<u8>
+    @c_symbol("_dispatch_source_type_proc") fn on_proc() -> std.ffi.Ptr<u8>
+    @c_symbol("_dispatch_source_type_signal") fn on_signal() -> std.ffi.Ptr<u8>
+    @c_symbol("_dispatch_source_type_timer") fn on_timer() -> std.ffi.Ptr<u8>
+    fn time_after(base: u64, ns: i64) -> u64 = "dispatch_time"
+    fn call_after(when: u64, q: std.ffi.Ptr<u8>, ctx: u64, f: std.ffi.CFn<fn(u64) -> ()>) = "dispatch_after_f"
+    fn new_source(kind: std.ffi.Ptr<u8>, handle: u64, mask: u64, q: std.ffi.Ptr<u8>) -> Option<Obj> = "dispatch_source_create"
+    fn set_context(s: Obj, ctx: u64) = "dispatch_set_context"
+    fn on_event(s: Obj, f: std.ffi.CFn<fn(u64) -> ()>) = "dispatch_source_set_event_handler_f"
+    fn on_cancel(s: Obj, f: std.ffi.CFn<fn(u64) -> ()>) = "dispatch_source_set_cancel_handler_f"
+    fn set_timer(s: Obj, start: u64, every: u64, leeway: u64) = "dispatch_source_set_timer"
+    fn resume(s: Obj) = "dispatch_resume"
+    fn cancel(s: Obj) = "dispatch_source_cancel"
+
+    fn signal(sig: i32, handler: u64) -> u64 = "signal"
+    fn kill(pid: i32, sig: i32) -> i32 = "kill"
+    fn wait(pid: i32, @ptr mut status: [i32], options: i32) -> i32 = "waitpid"
+    fn pipe(@ptr mut fds: [i32]) -> i32 = "pipe"
+    fn fcntl(fd: i32, cmd: i32, ...arg: i64) -> i32 = "fcntl"
+    fn read(fd: i32, @ptr mut buf: [u8], n: u64) -> i64 = "read"
+    fn write(fd: i32, @ptr buf: [u8], n: u64) -> i64 = "write"
+    fn close(fd: i32) -> i32 = "close"
+    fn errno_at() -> std.ffi.Ptr<i32> = "__error"
+    fn describe(code: i32) -> Option<std.ffi.CStr> = "strerror"
+    fn exit(code: i32) = "exit"
+    fn copy(@ptr mut to: [u8], from: std.ffi.Ptr<u8>, n: u64) -> u64 = "memcpy"
+    fn realpath(path: std.ffi.CStr, @ptr mut out: [u8]) -> Option<std.ffi.Ptr<u8>> = "realpath"
+    fn access(path: std.ffi.CStr, mode: i32) -> i32 = "access"
+    fn mkdir(path: std.ffi.CStr, mode: u16) -> i32 = "mkdir"
+    fn uid() -> u32 = "getuid"
+    fn passwd(uid: u32) -> Option<std.ffi.Ptr<Passwd>> = "getpwuid"
+    fn new_block(n: u64, size: u64) -> Option<std.ffi.MutPtr<Block>> = "calloc"
+    @c_symbol("_NSConcreteGlobalBlock") fn global_block() -> std.ffi.Ptr<u8>
+
+    fn actions_init(@ptr mut a: [u64]) -> i32 = "posix_spawn_file_actions_init"
+    fn actions_dup(@ptr mut a: [u64], from: i32, to: i32) -> i32 = "posix_spawn_file_actions_adddup2"
+    fn actions_open(@ptr mut a: [u64], fd: i32, path: std.ffi.CStr, flags: i32, mode: u16) -> i32 = "posix_spawn_file_actions_addopen"
+    fn actions_chdir(@ptr mut a: [u64], path: std.ffi.CStr) -> i32 = "posix_spawn_file_actions_addchdir_np"
+    fn actions_end(@ptr mut a: [u64]) -> i32 = "posix_spawn_file_actions_destroy"
+    fn attr_init(@ptr mut a: [u64]) -> i32 = "posix_spawnattr_init"
+    fn attr_flags(@ptr mut a: [u64], flags: i16) -> i32 = "posix_spawnattr_setflags"
+    fn attr_group(@ptr mut a: [u64], group: i32) -> i32 = "posix_spawnattr_setpgroup"
+    fn attr_defaults(@ptr mut a: [u64], @ptr set: [u32]) -> i32 = "posix_spawnattr_setsigdefault"
+    fn attr_mask(@ptr mut a: [u64], @ptr set: [u32]) -> i32 = "posix_spawnattr_setsigmask"
+    fn attr_end(@ptr mut a: [u64]) -> i32 = "posix_spawnattr_destroy"
+    fn spawn(
+        @ptr mut pid: [i32], path: std.ffi.CStr, @ptr a: [u64], @ptr attr: [u64], @ptr argv: [u64], @ptr envp: [u64],
+    ) -> i32 = "posix_spawn"
+
+}
+
+/// Keel's own functions as C addresses, for the system to call.
+pub extern service Calls {
+    @c_symbol("keel_source_fired") fn source_fired() -> std.ffi.CFn<fn(u64) -> ()>
+    @c_symbol("keel_source_ended") fn source_ended() -> std.ffi.CFn<fn(u64) -> ()>
+    @c_symbol("keel_later_fired") fn later_fired() -> std.ffi.CFn<fn(u64) -> ()>
+    @c_symbol("keel_alert_done") fn alert_done() -> std.ffi.CFn<fn(std.ffi.Ptr<Block>, i64) -> ()>
+    // Methods of KeelView and KeelDelegate. One function serves every method of one shape.
+    @c_symbol("keel_did") fn did() -> std.ffi.CFn<fn(Obj, Sel, Option<Obj>) -> ()>
+    @c_symbol("keel_says") fn says() -> std.ffi.CFn<fn(Obj, Sel, Option<Obj>) -> bool>
+    @c_symbol("keel_yes") fn yes() -> std.ffi.CFn<fn(Obj, Sel) -> bool>
+    @c_symbol("keel_resized") fn resized() -> std.ffi.CFn<fn(Obj, Sel, move Size) -> ()>
+    @c_symbol("keel_attached") fn attached() -> std.ffi.CFn<fn(Obj, Sel) -> ()>
+    @c_symbol("keel_drag_entered") fn drag_entered() -> std.ffi.CFn<fn(Obj, Sel, Obj) -> u64>
+    @c_symbol("keel_insert") fn insert() -> std.ffi.CFn<fn(Obj, Sel, Obj, move Range) -> ()>
+    @c_symbol("keel_mark") fn mark() -> std.ffi.CFn<fn(Obj, Sel, Obj, move Range, move Range) -> ()>
+    @c_symbol("keel_unmark") fn unmark() -> std.ffi.CFn<fn(Obj, Sel) -> ()>
+    @c_symbol("keel_has_marked") fn has_marked() -> std.ffi.CFn<fn(Obj, Sel) -> bool>
+    @c_symbol("keel_marked_range") fn marked_range() -> std.ffi.CFn<fn(Obj, Sel) -> Range>
+    @c_symbol("keel_selected_range") fn selected_range() -> std.ffi.CFn<fn(Obj, Sel) -> Range>
+    @c_symbol("keel_substring") fn substring() -> std.ffi.CFn<fn(Obj, Sel, move Range, u64) -> Option<Obj>>
+    @c_symbol("keel_mark_attributes") fn mark_attributes() -> std.ffi.CFn<fn(Obj, Sel) -> Obj>
+    @c_symbol("keel_first_rect") fn first_rect() -> std.ffi.CFn<fn(Obj, Sel, move Range, u64) -> Rect>
+    @c_symbol("keel_index_at") fn index_at() -> std.ffi.CFn<fn(Obj, Sel, move Point) -> u64>
+    @c_symbol("keel_plain_key") fn plain_key() -> std.ffi.CFn<fn(Obj, Sel, Sel) -> ()>
+    @c_symbol("keel_open_urls") fn open_urls() -> std.ffi.CFn<fn(Obj, Sel, Obj, Obj) -> ()>
+    @c_symbol("keel_reopen") fn reopen() -> std.ffi.CFn<fn(Obj, Sel, Obj, bool) -> bool>
+    @c_symbol("keel_dock_menu") fn dock_menu() -> std.ffi.CFn<fn(Obj, Sel, Obj) -> Obj>
+    @c_symbol("keel_should_quit") fn should_quit() -> std.ffi.CFn<fn(Obj, Sel, Obj) -> u64>
+    @c_symbol("keel_layout_changed") fn layout_changed() -> std.ffi.CFn<fn(Obj, Sel, Option<Obj>, Option<Obj>, Option<Obj>, u64) -> ()>
+}
+
+/// The two calls behind a frosted window. They are not public API, so they are looked up by
+/// name, and called through the address found.
+pub extern service Hidden {
+    fn dlsym(handle: i64, name: std.ffi.CStr) -> Option<std.ffi.Ptr<u8>> = "dlsym"
+    @indirect fn call_connection(fp: u64) -> i32
+    @indirect fn call_blur(fp: u64, conn: i32, win: u32, radius: u32) -> i32
+}
+
+/// The head of `struct passwd`, up to the login shell.
+@derive(Copy) @repr(C) pub struct Passwd {
+    name: u64, password: u64, uid: u32, gid: u32, change: i64, class: u64, gecos: u64, dir: u64, shell: u64,
+}
+
+/// A clang block literal with one captured word. It is marked global, so nothing copies or
+/// frees it; one leaks for each alert shown.
+@derive(Copy) @repr(C) pub struct Block {
+    isa: u64, flags: i32, reserved: i32, invoke: u64, descriptor: u64, ctx: u64, d_reserved: u64, d_size: u64,
+}
+
+/// Everything but raw memory: the few functions that read through a pointer also say `std.Unsafe`.
+pub bundle Mac = { Rt, Ns, Ak, Vw, Ca, Cg, Ct, Px, Calls }
+
+/// `s` as an autoreleased `NSString`.
+pub fn ns(s: str) -> Obj needs { Mac } {
+    let utf8: u32 = 0x0800_0100
+    match Cg.create_string(.None, s, utf8, 0) {
+        .Some(o) => Rt.autorelease(o)
+        .None => Rt.autorelease(Ns.new_obj(Ns.string_cls()))
+    }
+}
+
+/// The text of an `NSString`.
+pub fn text_of(o: Obj) -> str needs { Mac } {
+    let .Some(c) = Ns.utf8(o) else { return "" }
+    c.to_str() ?? ""
+}
+
+/// The text of `o` when it is a string at all. What comes out of the defaults may be anything.
+pub fn string_in(o: Obj) -> Option<str> needs { Mac } {
+    if Ns.is_kind(o, Ns.string_cls()) { .Some(text_of(o)) } else { .None }
+}
+
+pub fn retained(o: Obj) -> Obj needs { Mac } { Rt.retain(o) }
+
+/// An autoreleased `NSArray` of `items`.
+pub fn ns_array(items: [Obj]) -> Obj needs { Mac } {
+    let a = Ns.array(Ns.mut_array_cls())
+    for o in items { Ns.array_add(a, o) }
+    a
+}
+
+pub fn shared_app() -> Obj needs { Mac } { Ak.app(Ak.app_cls()) }
+
+pub fn note(s: str) needs { std.sys.Stdio } { std.sys.Stdio.eprintln(s) }
+
+/// One line on stdout, written at once. Tests read these.
+pub fn say(s: str) needs { std.sys.Stdio } {
+    try { std.sys.Stdio.write_out("$s\n")? } catch { std.sys.IoError { .. } => note("cannot write to stdout: $s") }
+}

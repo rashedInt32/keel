@@ -1,0 +1,187 @@
+/// What tests and scripts read: pictures, state as JSON, timings.
+namespace keel
+
+priv fn save(path: str, text: str) needs { std.sys.Fs, std.sys.Stdio } {
+    try { std.sys.Fs.write_atomic(path, text)? } catch { std.sys.IoError { .. } => note("cannot write $path") }
+}
+
+/// Renders the layer tree to a PNG from inside the app. Needs no screen capture. PATH.sha gets a
+/// hash of the raw pixels, which is what the tests compare.
+pub fn Editor.snapshot(e: Editor, path: str) needs { Mac, std.sys.Fs, std.sys.Stdio } {
+    let b = e.bounds()
+    let s = e.raster.scale
+    let .Some(ctx) = Cg.create_bitmap(.None, (b.w * s).to_u64(), (b.h * s).to_u64(), 8, 0, e.kit.space, WITH_ALPHA) else { return }
+    defer Rt.release(ctx)
+    Cg.scale(ctx, s, s)
+    Ca.render(e.layer, ctx)
+    if Cg.bitmap_data(ctx) is .Some(px) {
+        let size = Cg.bitmap_row(ctx) * Cg.bitmap_height(ctx)
+        let bytes: Vec<u8> = Vec.zeroed_u8(size)
+        let _ = Px.copy(mut bytes, px, size)
+        let hex = ""
+        for x in std.crypto.sha256(bytes) { hex.push(std.text.fmt_hex_u64(x.to_u64(), 2)) }
+        save("$path.sha", "$hex\n")
+    }
+    let .Some(image) = Cg.create_image(ctx) else { return }
+    defer Rt.release(image)
+    let .Some(out) = Cg.create_destination(Ns.file_url(Ns.url_cls(), ns(path)), ns("public.png"), 1, .None) else { return }
+    defer Rt.release(out)
+    Cg.destination_add(out, image, .None)
+    let _ = Cg.destination_finish(out)
+}
+
+priv fn numbers(mut w: std.json.Writer, name: str, list: [f64]) {
+    w.field_array(name) { mut w =>
+        for v in list { w.f64(v) }
+    }
+}
+
+/// The state the tests assert on, as JSON.
+pub fn Editor.dump(e: Editor, path: str) needs { Mac, std.sys.Fs, std.sys.Stdio } {
+    let w = std.json.Writer.new()
+    let win = Vw.window(e.view)
+    let b = e.bounds()
+    w.begin_object()
+    w.field_str("font", e.raster.family)
+    w.field_str("guifont", e.model.guifont)
+    w.field_f64("size", e.font.size)
+    w.field_bool("bold", e.font.bold)
+    w.field_bool("italic", e.font.italic)
+    w.field_f64("linespace", e.linespace)
+    numbers(mut w, "cell", [e.raster.cell_w, e.raster.cell_h])
+    numbers(mut w, "grid", [e.cols.to_f64(), e.rows.to_f64()])
+    w.field_f64("scroll_ms", e.scroll_ms)
+    w.field_bool("smooth", e.smooth)
+    w.field_bool("ligatures", e.ligatures)
+    w.field_str("title", e.title)
+    w.field_bool("ready", e.ready)
+    w.field_bool("fade", e.fade)
+    w.field_f64("dim", e.dim_amount.to_f64())
+    w.field_f64("scale", e.scale)
+    w.field_bool("edited", match win { .Some(o) => Ak.is_edited(o), .None => false })
+    w.field_f64("opacity", e.opacity)
+    w.field_i64("blur", e.blur)
+    w.field_bool("glass", e.is_glass())
+    w.field_bool("blurred_behind", e.blurred_behind)
+    w.field_bool("window_opaque", match win { .Some(o) => Ak.is_opaque(o), .None => true })
+    w.field_f64("view_alpha", match Ca.bg(e.layer) { .Some(c) => Cg.color_alpha(c), .None => 1.0 })
+    w.field_str("mode", e.model.mode_name)
+    numbers(mut w, "cursor", [e.model.cur_grid.to_f64(), e.model.cur_row.to_f64(), e.model.cur_col.to_f64()])
+    w.field_i64("bg", e.model.bg)
+    w.field_i64("fg", e.model.fg)
+    w.field_bool("ticking", e.ticking)
+    w.field_u64("rows_drawn", e.raster.count)
+    numbers(mut w, "view", [b.w, b.h, e.top_inset])
+    w.key("events")
+    w.begin_object()
+    for kv in move e.model.counts.entries() { w.field_u64(kv.0, kv.1) }
+    w.end_object()
+    w.key("grids")
+    w.begin_array()
+    for g in e.model.grids { e.dump_grid(mut w, g) }
+    w.end_array()
+    w.end_object()
+    save(path, w.finish())
+}
+
+priv fn Editor.dump_grid(e: Editor, mut w: std.json.Writer, g: Grid) needs { Mac } {
+    w.begin_object()
+    w.field_i64("id", g.id)
+    w.field_str("kind", match g.kind { .None => "none", .Window => "window", .Float => "float", .Message => "message" })
+    w.field_i64("cols", g.cols)
+    w.field_i64("rows", g.rows)
+    numbers(mut w, "pos", [g.row.to_f64(), g.col.to_f64()])
+    w.field_bool("hidden", g.hidden)
+    w.key("lines")
+    w.begin_array()
+    for line in g.cells {
+        let s = ""
+        for c in line { s.push(e.model.clusters.text(c.text)) }
+        w.str(s)
+    }
+    w.end_array()
+    let .Some(i) = e.view_of_grid(g.id) else {
+        // No view yet: what a grid nobody has drawn looks like.
+        w.field_f64("dim", 0.0)
+        for name in ["shaped", "translucent", "plate", "covered", "cut", "opaque_rows", "frost"] { w.field_bool(name, false) }
+        w.field_f64("shadow", 0.0)
+        numbers(mut w, "plate_ring", [])
+        numbers(mut w, "frame", [])
+        w.end_object()
+        return
+    }
+    let v = e.views[i]
+    w.field_f64("dim", v.dim_to.to_f64())
+    w.field_bool("shaped", Ca.mask(v.root) is .Some(_))
+    w.field_bool("translucent", v.clear)
+    w.field_f64("shadow", v.shadow.to_f64())
+    w.field_bool("plate", !Ca.is_hidden(v.plate))
+    w.field_bool("covered", v.covered)
+    w.key("plate_ring")
+    w.begin_array()
+    for c in v.plate_ring(g) { w.u64(c.to_u64()) }
+    w.end_array()
+    w.field_bool("cut", v.cut is .Some(_))
+    w.field_bool("opaque_rows", v.has_opaque_row())
+    let frosted = false
+    if v.frost is .Some(f) {
+        if !Ca.is_hidden(f) && Ca.filters(f) is .Some(list) { frosted = Ns.count(list) > 0 }
+    }
+    w.field_bool("frost", frosted)
+    let f = Ca.frame(v.wrapper)
+    numbers(mut w, "frame", [f.x, f.y, f.w, f.h])
+    w.end_object()
+}
+
+pub fn Editor.write_stats(e: Editor, path: str) needs { std.sys.Fs, std.sys.Stdio } {
+    let s = "{\"cell\":[${e.raster.cell_w},${e.raster.cell_h}],\"grid\":[${e.cols},${e.rows}],\"frames\":["
+    for i in 0..e.frames.len() {
+        if i > 0 { s.push(",") }
+        s.push("[${std.text.fmt_f64_fixed(e.frames[i].0, 4)},${std.text.fmt_f64_fixed(e.frames[i].1, 2)}]")
+    }
+    s.push("],\"flushes\":[")
+    for i in 0..e.flushes.len() {
+        if i > 0 { s.push(",") }
+        let f = e.flushes[i]
+        s.push("[${std.text.fmt_f64_fixed(f.at, 4)},${std.text.fmt_f64_fixed(f.ms, 3)},${f.rows}]")
+    }
+    s.push("]}\n")
+    save(path, s)
+}
+
+/// Every window's state, and its picture when DIR/want-png exists: pictures cost real CPU.
+pub fn App.debug_dump(a: App) needs { Mac, std.sys.Fs, std.sys.Stdio } {
+    let .Some(dir) = a.debug_dir else { return }
+    provide { std.mem.Arena } {
+        // For this user only. It may be there already.
+        let _ = Px.mkdir(std.ffi.CStr.from_str(dir) ?? c"", 0x1c0)
+    }
+    let pictures = std.sys.Fs.exists("$dir/want-png") ?? false
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_f64("env_probe_ms", a.probe_ms)
+    w.field_bool("env_probe_ok", a.probe_ok)
+    w.field_f64("uptime_s", Ca.now() - a.launched_at)
+    w.key("windows")
+    w.begin_array()
+    for i in 0..a.wins.len() {
+        let c = a.wins[i]
+        c.ed.dump("$dir/win-$i.json")
+        if pictures { c.ed.snapshot("$dir/win-$i.png") }
+        let f = Ak.frame(c.window)
+        w.begin_object()
+        w.field_str("folder", c.folder)
+        w.field_bool("key", Ak.is_key(c.window))
+        w.field_bool("visible", Ak.is_visible(c.window))
+        w.field_u64("tabs", match Ak.tabs(c.window) { .Some(t) => Ns.count(t), .None => 1 })
+        w.field_str("frame", "{{${f.x}, ${f.y}}, {${f.w}, ${f.h}}}")
+        w.field_f64("topInset", c.ed.top_inset)
+        w.field_f64("titleCenter", c.ed.title_center)
+        w.field_i64("nvim", c.ed.nvim.pid.to_i64())
+        w.field_f64("scale", c.ed.scale)
+        w.end_object()
+    }
+    w.end_array()
+    w.end_object()
+    save("$dir/app.json", w.finish())
+}

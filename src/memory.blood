@@ -1,0 +1,137 @@
+/// What Keel remembers between launches: folder paths and the last theme's colours. Never file
+/// contents, never the environment. Another process can edit the defaults file, so everything
+/// read back is checked again: paths through `validate_path`, lists capped, colours in range.
+namespace keel
+
+const MAX_RECENT: u64 = 10
+const MAX_OPEN: u64 = 32
+const RECENT_KEY: str = "recentFolders"
+const OPEN_KEY: str = "openFolders"
+const COLORS_KEY: str = "colors"
+const LEGACY_KEY: str = "lastFolder"
+
+/// A defaults store. The tests use a scratch suite, so they never touch the real settings.
+@derive(Copy) pub struct Memory { pub d: Obj }
+
+@derive(Copy, Eq) pub struct Colors { pub bg: i64, pub fg: i64 }
+
+pub fn Memory.standard() -> Memory needs { Mac } { Memory { d: Ns.defaults(Ns.defaults_cls()) } }
+
+/// Stored value `v` as a folder that exists now.
+pub fn stored_folder(v: Obj) -> Option<str> needs { Mac, std.sys.Fs } {
+    let .Some(s) = string_in(v) else { return .None }
+    folder_at(s)
+}
+
+pub fn folder_at(s: str) -> Option<str> needs { Mac, std.sys.Fs } {
+    if !s.starts_with("/") || s.len() >= 4096 { return .None }
+    if validate_path(s) is .Some(t) {
+        if t is .Folder { path } { return .Some(path.clone()) }
+    }
+    .None
+}
+
+/// The recent list as stored, the pre-list key included. Unchecked.
+priv fn raw_recents(m: Memory) -> Vec<Obj> needs { Mac } {
+    let out: Vec<Obj> = []
+    if Ns.stored_array(m.d, ns(RECENT_KEY)) is .Some(a) {
+        for i in 0..std.num.min(Ns.count(a), MAX_RECENT * 2) { out.push(Ns.at(a, i)) }
+    }
+    if Ns.stored_string(m.d, ns(LEGACY_KEY)) is .Some(s) { out.push(s) }
+    out
+}
+
+/// Most recent first. The folder of the window that last had focus leads.
+pub fn Memory.recents(m: Memory) -> Vec<str> needs { Mac, std.sys.Fs } {
+    let out: Vec<str> = []
+    for v in raw_recents(m) {
+        if stored_folder(v) is .Some(p) {
+            if !out.contains(p) { out.push(p.clone()) }
+        }
+        if out.len() == MAX_RECENT { break }
+    }
+    out
+}
+
+/// The list as stored, for showing only: absolute, sane strings, no disk access. Anything
+/// opened from it goes through `folder_at` first.
+pub fn Memory.stored_recents(m: Memory) -> Vec<str> needs { Mac } {
+    let out: Vec<str> = []
+    for v in raw_recents(m) {
+        if string_in(v) is .Some(s) {
+            if s.starts_with("/") && sane_path(s) && !out.contains(s) { out.push(s.clone()) }
+        }
+        if out.len() == MAX_RECENT { break }
+    }
+    out
+}
+
+pub fn Memory.note_recent(m: Memory, p: str) needs { Mac } {
+    let list = ns_array([ns(p)])
+    if Ns.stored_array(m.d, ns(RECENT_KEY)) is .Some(old) {
+        for i in 0..Ns.count(old) {
+            if Ns.count(list) >= MAX_RECENT { break }
+            if string_in(Ns.at(old, i)) is .Some(s) {
+                if s != p { Ns.array_add(list, ns(s)) }
+            }
+        }
+    }
+    Ns.store(m.d, list, ns(RECENT_KEY))
+    Ns.unstore(m.d, ns(LEGACY_KEY))
+}
+
+pub fn Memory.clear_recents(m: Memory) needs { Mac } {
+    Ns.unstore(m.d, ns(RECENT_KEY))
+    Ns.unstore(m.d, ns(LEGACY_KEY))
+}
+
+/// The folders open at the last quit, as windows of tabs.
+pub fn Memory.open_groups(m: Memory) -> Vec<Vec<str>> needs { Mac, std.sys.Fs } {
+    let seen: Vec<str> = []
+    let out: Vec<Vec<str>> = []
+    let .Some(groups) = Ns.stored_array(m.d, ns(OPEN_KEY)) else { return out }
+    for i in 0..std.num.min(Ns.count(groups), MAX_OPEN) {
+        let g = Ns.at(groups, i)
+        if !Ns.is_kind(g, Ns.array_cls()) { continue }
+        let tabs: Vec<str> = []
+        for k in 0..std.num.min(Ns.count(g), MAX_OPEN) {
+            if seen.len() >= MAX_OPEN { break }
+            if stored_folder(Ns.at(g, k)) is .Some(p) {
+                if !seen.contains(p) {
+                    seen.push(p.clone())
+                    tabs.push(p.clone())
+                }
+            }
+        }
+        if tabs.len() > 0 { out.push(move tabs) }
+    }
+    out
+}
+
+pub fn Memory.set_open_groups(m: Memory, groups: Vec<Vec<str>>) needs { Mac } {
+    let all = ns_array([])
+    for g in groups {
+        let tabs = ns_array([])
+        for p in g { Ns.array_add(tabs, ns(p)) }
+        Ns.array_add(all, tabs)
+    }
+    Ns.store(m.d, all, ns(OPEN_KEY))
+}
+
+priv fn is_color(v: i64) -> bool { v >= 0 && v <= 0xffffff }
+
+pub fn Memory.colors(m: Memory) -> Option<Colors> needs { Mac } {
+    let a = Ns.stored_array(m.d, ns(COLORS_KEY))?
+    if Ns.count(a) != 2 { return .None }
+    let b = Ns.at(a, 0)
+    let f = Ns.at(a, 1)
+    if !Ns.is_kind(b, Ns.number_cls()) || !Ns.is_kind(f, Ns.number_cls()) { return .None }
+    let c = Colors { bg: Ns.int_value(b), fg: Ns.int_value(f) }
+    if is_color(c.bg) && is_color(c.fg) { .Some(c) } else { .None }
+}
+
+pub fn Memory.set_colors(m: Memory, c: Colors) needs { Mac } {
+    if !is_color(c.bg) || !is_color(c.fg) || m.colors() == .Some(c) { return }
+    let n = Ns.number_cls()
+    Ns.store(m.d, ns_array([Ns.number(n, c.bg), Ns.number(n, c.fg)]), ns(COLORS_KEY))
+}

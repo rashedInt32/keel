@@ -1,0 +1,70 @@
+/// Things made once and used everywhere: Cocoa's constants, the colour space, and the action
+/// table that keeps every layer from animating on its own.
+namespace keel
+
+pub struct Kit {
+    pub space: Obj
+    pub no_actions: Obj
+    pub common_modes: Obj
+    pub text_type: Obj
+    pub file_type: Obj
+    pub files_only: Obj
+    pub attr_font: Obj
+    pub attr_color: Obj
+    pub attr_underline: Obj
+    pub light: Obj
+    pub dark: Obj
+    pub folder_image: Obj
+    pub ct_font: Obj
+    pub ct_ligature: Obj
+    pub ct_features: Obj
+    pub ct_tag: Obj
+    pub ct_value: Obj
+}
+
+pub fn Kit.load() -> Kit needs { Mac, std.Unsafe } {
+    Kit {
+        space: Cg.create_space(Cg.srgb_name().read())
+        no_actions: retained(no_actions())
+        common_modes: Ns.common_modes().read()
+        text_type: Ak.type_string().read()
+        file_type: Ak.type_file_url().read()
+        files_only: Ak.file_urls_only().read()
+        attr_font: Ak.attr_font().read()
+        attr_color: Ak.attr_color().read()
+        attr_underline: Ak.attr_underline().read()
+        light: Ak.aqua().read()
+        dark: Ak.dark_aqua().read()
+        folder_image: Ak.folder_image().read()
+        ct_font: Ct.attr_font().read()
+        ct_ligature: Ct.attr_ligature().read()
+        ct_features: Ct.attr_features().read()
+        ct_tag: Ct.feature_tag().read()
+        ct_value: Ct.feature_value().read()
+    }
+}
+
+/// No implicit animations anywhere. Every move is ours.
+priv fn no_actions() -> Obj needs { Mac } {
+    let d = Ns.dict(Ns.mut_dict_cls())
+    let none = Ns.null(Ns.null_cls())
+    for key in ["position", "bounds", "contents", "hidden", "sublayers", "backgroundColor", "zPosition", "opacity",
+        "frame", "anchorPoint", "shadowPath", "shadowOpacity", "string", "foregroundColor"] {
+        Ns.dict_set(d, none, ns(key))
+    }
+    d
+}
+
+/// A plain layer, held up by whatever it is added to.
+pub fn Kit.layer(k: Kit) -> Obj needs { Mac } { k.quiet(Ca.layer(Ca.layer_cls())) }
+
+pub fn Kit.quiet(k: Kit, l: Obj) -> Obj needs { Mac } {
+    Ca.set_actions(l, k.no_actions)
+    Ca.set_anchor(l, Point { x: 0.0, y: 0.0 })
+    l
+}
+
+/// A new colour the caller releases. Parts run from 0 to 1.
+pub fn Kit.create_color(k: Kit, r: f64, g: f64, b: f64, a: f64) -> Obj needs { Mac } {
+    Cg.create_color(k.space, [r, g, b, a])
+}

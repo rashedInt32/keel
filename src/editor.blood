@@ -1,0 +1,516 @@
+/// One nvim and the view that shows it. This file: its state, its settings and its layout.
+namespace keel
+
+/// What the command line decided. The app itself runs with the defaults.
+@derive(Copy)
+pub struct Setup {
+    pub test_mode: bool = false
+    pub hidden: bool = false
+    pub stats: bool = false
+    pub scroll_ms: Option<f64> = .None
+    pub smooth: Option<bool> = .None
+}
+
+/// The room beside the grid. It hangs from the bottom edge, so the statusline always sits
+/// `PAD_BOTTOM` above it. The part of a row that does not fit goes to the top, under the title bar.
+pub const PAD_X: f64 = 12.0
+pub const PAD_BOTTOM: f64 = 5.0
+pub const PAD_TOP: f64 = 6.0
+
+/// Everything that decides how the cursor looks and where it is.
+@derive(Eq)
+priv struct CursorKey {
+    grid: i64, scrolls: bool, x: f64, y: f64, shape: Shape, share: f64, fg: i64, bg: i64, wide: bool, cell: Cell,
+    epoch: u64, w: f64, h: f64,
+}
+
+@derive(Copy) pub struct FlushTime { pub at: f64, pub ms: f64, pub rows: u64 }
+
+pub struct Editor {
+    pub kit: Kit
+    pub setup: Setup
+    pub memory: Memory
+    pub view: Obj
+    pub layer: Obj
+    pub model: Model
+    pub nvim: Nvim
+    pub raster: Raster
+    pub views: Vec<GridView> = []
+    priv roles: Roles = Roles {}
+    pub cursor: Obj
+    pub title_layer: Obj
+    pub marked_layer: Obj
+    pub scale: f64
+    pub cols: i64 = 0
+    pub rows: i64 = 0
+    /// How far below the top edge the window buttons are centred.
+    pub title_center: f64 = 14.0
+    /// Everything the window puts above the content: title bar, plus the tab bar when it shows.
+    pub top_inset: f64 = 28.0
+    priv placed_rows: i64 = -1
+    pub title: str
+    // All of these come from nvim. See `apply_options` and `take_tunables`.
+    pub font: FontSpec
+    pub linespace: f64 = 0.0
+    pub ligatures: bool = true
+    pub scroll_ms: f64 = 200.0
+    pub smooth: bool = true
+    pub fade: bool = true          // floats fade in and out, splits fade on focus
+    pub dim_amount: f32 = 0.25     // how far an inactive split fades
+    pub opacity: f64 = 1.0         // vim.g.keel_opacity: the window background's share
+    pub blur: i64 = 0              // vim.g.keel_blur: how far what shows through is blurred
+    pub blurred_behind: bool = false
+    priv active_grid: i64 = 0
+    priv last_guifont: Option<str> = .None
+    priv start_guifont: str = ""
+    pub ready: bool = false
+    priv pending_files: Vec<str> = []
+    pub marked: str = ""           // text an input method is still composing
+    pub cur_key: Option<Key> = .None
+    pub cursor_rect: Rect = Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }
+    priv cursor_key: Option<CursorKey> = .None
+    priv link: Option<Obj> = .None
+    priv timer: Option<Obj> = .None
+    priv last_tick: f64 = 0.0
+    pub ticking: bool = false
+    priv wheel_left: f64 = 0.0
+    priv last_bg: i64 = -1
+    priv last_drag: Option<(i64, i64, i64)> = .None
+    priv started: f64
+    pub frames: Vec<(f64, f64)> = []
+    pub flushes: Vec<FlushTime> = []
+    pub effects: Vec<Effect> = []
+}
+
+/// Builds the editor behind `view`, a fresh KeelView.
+pub fn Editor.new(kit: Kit, setup: Setup, memory: Memory, view: Obj, id: u64, scale: f64, title: str) -> Editor needs { Mac } {
+    let model = Model {}
+    // The last theme's colours, so a new window does not flash another one.
+    if !setup.test_mode && memory.colors() is .Some(c) {
+        model.bg = c.bg
+        model.fg = c.fg
+    }
+    let font = pick_font("")
+    let raster = Raster.new(kit, font, Look { linespace: 0.0, scale, ligatures: true, glass: false })
+    let layer = Ca.layer(Ca.layer_cls())
+    Ca.set_actions(layer, kit.no_actions)
+    Vw.set_layer(view, layer)
+    Vw.set_wants_layer(view, true)
+    Ca.set_bg(layer, .Some(raster.color(model.bg)))
+    Vw.accept_drops(view, ns_array([kit.file_type]))
+    let cursor = retained(kit.layer())
+    Ca.set_z(cursor, 50.0)
+    let title_layer = kit.quiet(Ca.layer(Ca.text_cls()))
+    let marked_layer = kit.quiet(Ca.layer(Ca.text_cls()))
+    Ca.set_scale(title_layer, scale)
+    Ca.set_scale(marked_layer, scale)
+    Ca.set_font(title_layer, Ak.system_font(Ak.font_cls(), 13.0, 0.23))
+    Ca.set_font_size(title_layer, 13.0)
+    Ca.set_alignment(title_layer, ns("center"))
+    Ca.set_truncation(title_layer, ns("end"))
+    Ca.set_z(title_layer, 900.0)
+    Ca.add(layer, title_layer)
+    Ca.set_z(marked_layer, 1000.0)
+    Ca.set_hidden(marked_layer, true)
+    Ca.add(layer, marked_layer)
+    let e = Editor {
+        kit: kit.clone(), setup, memory, view, layer, model, nvim: Nvim.new(id), raster, cursor, title_layer, marked_layer, scale,
+        title: title.clone(), font, started: Ca.now(),
+        scroll_ms: setup.scroll_ms ?? 200.0, smooth: setup.smooth ?? true,
+    }
+    e.layout_title()
+    e
+}
+
+/// Stops everything that could keep the view ticking after its window closes. nvim's process is
+/// the caller's to end.
+pub fn Editor.free(move e: Editor) needs { Mac } {
+    e.stop_ticker()
+    if e.link is .Some(l) {
+        Vw.link_end(l)
+        Rt.release(l)
+    }
+    e.nvim.hang_up()
+    for v in move e.views { v.free() }
+    Rt.release(e.cursor)
+    e.raster.free()
+}
+
+pub fn Editor.bounds(e: Editor) -> Rect needs { Mac } { Vw.bounds(e.view) }
+
+/// Columns and rows that fit.
+pub fn Editor.grid_size(e: Editor) -> (i64, i64) needs { Mac } {
+    let b = e.bounds()
+    let c = ((b.w - 2.0 * PAD_X) / e.raster.cell_w).to_i64()
+    let r = ((b.h - e.top_inset - PAD_TOP - PAD_BOTTOM) / e.raster.cell_h).to_i64()
+    (std.num.clamp(c, 20, 1000), std.num.clamp(r, 5, 500))
+}
+
+/// Runs in nvim before the config. It tells Keel when the unsaved state changes, and after the
+/// config it gives Cmd+S its Mac meaning, unless the config gave it another. A fixed script:
+/// nothing from outside is spliced into it.
+const WINDOW_LUA: str = """
+local chan = ...
+local group = vim.api.nvim_create_augroup("keel_window", { clear = true })
+local last = nil
+local function changed()
+  for _, b in ipairs(vim.fn.getbufinfo({ bufmodified = 1 })) do
+    local bt = vim.bo[b.bufnr].buftype
+    if bt ~= "nofile" and bt ~= "terminal" and bt ~= "prompt" then return true end
+  end
+  return false
+end
+-- Checked right away, never scheduled: scheduled work makes nvim settle again,
+-- which would fire SafeState again, for ever.
+local function report()
+  local m = changed()
+  if m ~= last then
+    last = m
+    vim.rpcnotify(chan, "keel_modified", m)
+  end
+end
+-- SafeState comes each time nvim settles after input, so an undo back to the saved
+-- text counts too. Only events this nvim knows are asked for.
+local events = {}
+for _, e in ipairs({ "BufModifiedSet", "SafeState", "BufWritePost", "BufDelete", "BufWipeout" }) do
+  if vim.fn.exists("##" .. e) == 1 then events[#events + 1] = e end
+end
+vim.api.nvim_create_autocmd(events, { group = group, callback = report })
+-- A command line just closed: `:let g:keel_blur = 16` may have changed a setting.
+-- The command runs after CmdlineLeave, so Keel is told once it has run.
+vim.api.nvim_create_autocmd("CmdlineLeave", { group = group, callback = function()
+  vim.schedule(function() vim.rpcnotify(chan, "keel_tune") end)
+end })
+-- Cmd+C: copy the selection, decided here so it keeps its place among the keys.
+vim.keymap.set("x", "<Plug>(keel-copy)", '"+y')
+vim.keymap.set("s", "<Plug>(keel-copy)", '<C-g>"+y')
+vim.api.nvim_create_autocmd("VimEnter", { group = group, once = true, callback = function()
+  report()
+  for _, mode in ipairs({ "n", "i", "x", "s" }) do
+    if vim.fn.maparg("<D-s>", mode) == "" then
+      vim.keymap.set(mode, "<D-s>", "<Cmd>update<CR>", { desc = "Save (Keel)" })
+    end
+  end
+end })
+"""
+
+const TUNABLES_LUA: str = """
+return { scroll_ms = vim.g.keel_scroll_ms, smooth = vim.g.keel_smooth, ligatures = vim.g.keel_ligatures,
+  fade = vim.g.keel_fade, dim = vim.g.keel_dim, opacity = vim.g.keel_opacity, blur = vim.g.keel_blur }
+"""
+
+pub fn Editor.start(mut e: Editor, path: str, args: Vec<str>, cwd: str, env: Map<str, str>) -> Result<(), str> needs { Mac, std.Unsafe } {
+    let (c, r) = e.grid_size()
+    e.cols = c
+    e.rows = r
+    match e.nvim.start(path, args, cwd, env) {
+        .Ok(_) => {}
+        .Err(why) => return .Err(why.clone())
+    }
+    // nvim holds its startup until a UI attaches, so the user's config can test `vim.g.keel`.
+    e.nvim.request("nvim_set_var", .None) { mut w =>
+        w.write_array_len(2)
+        put(mut w, "keel")
+        w.write_bool(true)
+    }
+    e.nvim.request("nvim_get_chan_info", .Some(.Channel)) { mut w =>
+        w.write_array_len(1)
+        w.write_int64(0)
+    }
+    .Ok(())
+}
+
+/// nvim said which channel Keel is on. Set the window up, then attach.
+pub fn Editor.attach(mut e: Editor, d: msgpack.Doc, info: msgpack.Node) needs { Mac, std.Unsafe } {
+    let chan: i64 = match d.get(info, "id") {
+        .Some(n) => int_of(d, n) ?? 0
+        .None => 0
+    }
+    if chan > 0 {
+        e.autocmd("autocmd VimEnter * ++once call rpcnotify($chan, 'keel_ready')")
+        e.nvim.request("nvim_exec_lua", .Some(.Script)) { mut w =>
+            w.write_array_len(2)
+            put(mut w, WINDOW_LUA)
+            w.write_array_len(1)
+            w.write_int64(chan)
+        }
+    }
+    // One wheel step is one line here. The spring does the smoothing.
+    e.autocmd("autocmd VimEnter * ++once set mousescroll=ver:1,hor:6")
+    let cols = e.cols
+    let rows = e.rows
+    e.nvim.request("nvim_ui_attach", .Some(.Attached)) { mut w =>
+        w.write_array_len(3)
+        w.write_int64(cols)
+        w.write_int64(rows)
+        w.write_map_len(3)
+        for key in ["rgb", "ext_linegrid", "ext_multigrid"] {
+            put(mut w, key)
+            w.write_bool(true)
+        }
+    }
+}
+
+priv fn Editor.autocmd(mut e: Editor, line: str) needs { Mac, std.Unsafe } {
+    e.nvim.request("nvim_command", .None) { mut w =>
+        w.write_array_len(1)
+        put(mut w, line)
+    }
+}
+
+// MARK: settings from nvim
+
+/// The config has run.
+pub fn Editor.became_ready(mut e: Editor) needs { Mac, std.Unsafe } {
+    e.ready = true
+    // Whatever the config left in guifont is what "reset font size" goes back to.
+    e.start_guifont = e.model.guifont.clone()
+    e.ask_tunables()
+    for f in move std.mem.take(mut e.pending_files) { e.edit(f) }
+}
+
+/// vim.g.keel_scroll_ms, keel_smooth, keel_ligatures, keel_fade, keel_dim, keel_opacity and
+/// keel_blur. Read at startup, whenever the window gets focus and whenever the command line
+/// closes, so `:let g:keel_blur = 16` applies at once.
+pub fn Editor.ask_tunables(mut e: Editor) needs { Mac, std.Unsafe } {
+    if !e.ready || !e.nvim.running { return }
+    e.nvim.request("nvim_exec_lua", .Some(.Tunables)) { mut w =>
+        w.write_array_len(2)
+        put(mut w, TUNABLES_LUA)
+        w.write_array_len(0)
+    }
+}
+
+priv fn num_in(d: msgpack.Doc, map: msgpack.Node, key: view str, missing: f64) -> f64 {
+    let .Some(n) = d.get(map, key) else { return missing }
+    num_of(d, n) ?? missing
+}
+
+priv fn yes_in(d: msgpack.Doc, map: msgpack.Node, key: view str) -> bool {
+    let .Some(n) = d.get(map, key) else { return true }
+    bool_of(d, n) ?? true
+}
+
+pub fn Editor.take_tunables(mut e: Editor, d: msgpack.Doc, got: msgpack.Node) needs { Mac, std.Unsafe } {
+    e.scroll_ms = e.setup.scroll_ms ?? num_in(d, got, "scroll_ms", 200.0).max(20.0).min(1000.0)
+    e.smooth = e.setup.smooth ?? yes_in(d, got, "smooth")
+    e.fade = yes_in(d, got, "fade")
+    // A number from 0 to 0.8, or false for none.
+    let dim = num_in(d, got, "dim", 0.25)
+    if d.get(got, "dim") is .Some(n) {
+        if d.as_bool(n) == .Some(false) { dim = 0.0 }
+    }
+    let amount = dim.max(0.0).min(0.8).to_f32()
+    if amount != e.dim_amount {
+        e.dim_amount = amount
+        for v in mut e.views { v.dim_to = -1.0 }
+        begin_quiet()
+        e.update_dim()
+        end_quiet()
+    }
+    // Opacity from 0.5 to 1, blur from 0 to 30. Anything else means off.
+    let opacity = num_in(d, got, "opacity", 1.0).max(0.5).min(1.0)
+    let blur = num_in(d, got, "blur", 0.0).round().max(0.0).min(30.0).to_i64()
+    let was_glass = e.is_glass()
+    let changed = opacity != e.opacity || blur != e.blur
+    e.opacity = opacity
+    e.blur = blur
+    let ligatures = yes_in(d, got, "ligatures")
+    if ligatures != e.ligatures || e.is_glass() != was_glass {
+        // Rows are drawn again: with glass, their default background is clear.
+        e.ligatures = ligatures
+        e.rebuild_raster()
+        e.flush()
+    }
+    if changed {
+        begin_quiet()
+        e.apply_glass()
+        e.roles.forget()
+        e.arrange_floats()
+        end_quiet()
+    }
+}
+
+pub fn Editor.is_glass(e: Editor) -> bool { e.opacity < 1.0 }
+
+/// The window background: the colorscheme's own, see-through by keel_opacity, with the desktop
+/// behind it blurred by keel_blur.
+pub fn Editor.apply_glass(mut e: Editor) needs { Mac } {
+    let glass = e.is_glass()
+    let c = e.raster.color(e.model.bg)
+    let shown = if glass { Rt.autorelease(Cg.copy_color_alpha(c, e.opacity)) } else { c }
+    Ca.set_bg(e.layer, .Some(shown))
+    let .Some(w) = Vw.window(e.view) else { return }
+    Ak.set_opaque(w, !glass)
+    let solid = Ak.color_of(Ak.color_cls(), c) ?? Ak.clear_color(Ak.color_cls())
+    Ak.set_window_bg(w, if glass { Ak.clear_color(Ak.color_cls()) } else { solid })
+    e.effects.push(Effect.Blur { view: e.view, radius: if glass { e.blur } else { 0 } })
+}
+
+pub fn Editor.apply_options(mut e: Editor) needs { Mac, std.Unsafe } {
+    let gf = e.model.guifont.clone()
+    let ls = std.num.clamp(e.model.linespace, -4, 40).to_f64()
+    if e.last_guifont == .Some(gf.clone()) && ls == e.linespace { return }
+    let f = pick_font(gf)
+    e.last_guifont = .Some(gf)
+    if f == e.font && ls == e.linespace { return }
+    e.font = f
+    e.linespace = ls
+    e.rebuild_raster()
+}
+
+priv fn Editor.rebuild_raster(mut e: Editor) needs { Mac, std.Unsafe } {
+    let next = Raster.new(e.kit, e.font, Look { linespace: e.linespace, scale: e.scale, ligatures: e.ligatures, glass: e.is_glass() })
+    next.count = e.raster.count
+    let old = std.mem.replace(mut e.raster, move next)
+    old.free()
+    e.cursor_key = .None
+    for v in mut e.views { v.drop_rows() }
+    e.model.touch_all()
+    e.resize_grid()
+}
+
+/// The window moved to a display with another pixel density. Everything is drawn again.
+pub fn Editor.set_scale(mut e: Editor, s: f64) needs { Mac, std.Unsafe } {
+    if s <= 0.0 || s == e.scale { return }
+    e.scale = s
+    Ca.set_scale(e.title_layer, s)
+    Ca.set_scale(e.marked_layer, s)
+    e.rebuild_raster()
+    e.flush()
+}
+
+/// The size shortcuts go through nvim's own option, so nvim stays the one source. 0 resets.
+pub fn Editor.change_font(mut e: Editor, step: i64) needs { Mac, std.Unsafe } {
+    let want = e.start_guifont.clone()
+    if step != 0 {
+        let f = e.font.clone()
+        f.size = (f.size + step.to_f64()).clamp(MIN_SIZE, MAX_SIZE)
+        want = f.guifont()
+    }
+    e.nvim.notify("nvim_set_option_value") { mut w =>
+        w.write_array_len(3)
+        put(mut w, "guifont")
+        put(mut w, want)
+        w.write_map_len(0)
+    }
+}
+
+/// Opens a file in this window. The path travels as one structured argument, so no character in
+/// a file name can act as a command.
+pub fn Editor.edit(mut e: Editor, path: str) needs { Mac, std.Unsafe } {
+    if !e.ready {
+        e.pending_files.push(path.clone())
+        return
+    }
+    e.nvim.request("nvim_cmd", .None) { mut w =>
+        w.write_array_len(2)
+        w.write_map_len(3)
+        put(mut w, "cmd")
+        put(mut w, "edit")
+        put(mut w, "args")
+        w.write_array_len(1)
+        put(mut w, path)
+        put(mut w, "magic")
+        w.write_map_len(2)
+        put(mut w, "file")
+        w.write_bool(false)
+        put(mut w, "bar")
+        w.write_bool(false)
+        w.write_map_len(0)
+    }
+}
+
+// MARK: layout
+
+pub fn begin_quiet() needs { Mac } {
+    Ca.begin(Ca.txn_cls())
+    Ca.disable_actions(Ca.txn_cls(), true)
+}
+
+pub fn end_quiet() needs { Mac } { Ca.commit(Ca.txn_cls()) }
+
+/// Where the title goes, and in what colour: halfway between the text and the background.
+pub fn Editor.layout_title(e: Editor) needs { Mac } {
+    let b = e.bounds()
+    let h: f64 = 18.0
+    Ca.set_string(e.title_layer, ns(e.title))
+    Ca.set_frame(e.title_layer, Rect.new(90.0, b.h - e.title_center - h / 2.0, (b.w - 180.0).max(0.0), h))
+    // Full screen has no title bar to sit in.
+    Ca.set_hidden(e.title_layer, e.top_inset < 20.0)
+    let c = e.kit.create_color(
+        (channel(e.model.fg, 16) * 0.5 + channel(e.model.bg, 16) * 0.5) / 255.0,
+        (channel(e.model.fg, 8) * 0.5 + channel(e.model.bg, 8) * 0.5) / 255.0,
+        (channel(e.model.fg, 0) * 0.5 + channel(e.model.bg, 0) * 0.5) / 255.0, 1.0)
+    Ca.set_fg(e.title_layer, c)
+    Rt.release(c)
+}
+
+/// Keeps the title on the window buttons' line and the grid below the title and tab bars.
+pub fn Editor.set_insets(mut e: Editor, top: f64, title_center: f64) needs { Mac, std.Unsafe } {
+    if title_center != e.title_center {
+        e.title_center = title_center
+        e.layout_title()
+    }
+    if top != e.top_inset {
+        e.top_inset = top
+        e.relayout()
+    }
+}
+
+pub fn Editor.resize_grid(mut e: Editor) needs { Mac, std.Unsafe } {
+    let (c, r) = e.grid_size()
+    if (c == e.cols && r == e.rows) || !e.nvim.running { return }
+    e.cols = c
+    e.rows = r
+    e.nvim.notify("nvim_ui_try_resize") { mut w =>
+        w.write_array_len(2)
+        w.write_int64(c)
+        w.write_int64(r)
+    }
+}
+
+pub fn Editor.relayout(mut e: Editor) needs { Mac, std.Unsafe } {
+    begin_quiet()
+    e.place_all()
+    e.arrange_floats()
+    e.layout_title()
+    e.update_cursor()
+    end_quiet()
+    e.resize_grid()
+}
+
+/// Rows nvim has drawn. Until the first resize arrives, the rows asked for.
+pub fn Editor.drawn_rows(e: Editor) -> i64 {
+    if e.model.find(1) is .Some(i) {
+        if e.model.grids[i].rows > 0 { return e.model.grids[i].rows }
+    }
+    e.rows
+}
+
+/// Where grid `gi` goes in the view.
+priv fn Editor.frame_of(e: Editor, gi: u64) -> Rect {
+    let g = e.model.grids[gi]
+    let s = e.raster.grid_size(g)
+    let top = PAD_BOTTOM + (e.drawn_rows() - g.row).to_f64() * e.raster.cell_h
+    Rect.new(PAD_X + g.col.to_f64() * e.raster.cell_w, top - s.h, s.w, s.h)
+}
+
+pub fn Editor.place(mut e: Editor, vi: u64, gi: u64) needs { Mac } {
+    let frame = e.frame_of(gi)
+    e.views[vi].place(e.model, e.model.grids[gi], mut e.raster, frame)
+}
+
+pub fn Editor.place_all(mut e: Editor) needs { Mac } {
+    for vi in 0..e.views.len() {
+        if e.model.find(e.views[vi].id) is .Some(gi) { e.place(vi, gi) }
+    }
+}
+
+pub fn Editor.arrange_floats(mut e: Editor) needs { Mac } {
+    let screen: (i64, i64) = match e.model.find(1) {
+        .Some(i) => (e.model.grids[i].rows, e.model.grids[i].cols)
+        .None => (e.rows, e.cols)
+    }
+    arrange(mut e.roles, mut e.views, e.model, e.raster, screen, e.blur)
+}

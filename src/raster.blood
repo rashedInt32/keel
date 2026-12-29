@@ -1,0 +1,359 @@
+/// Draws one grid row into a bitmap. Each row is drawn once and then reused until its cells
+/// change, so scrolling only moves finished images.
+namespace keel
+
+pub struct Raster {
+    pub kit: Kit
+    pub scale: f64
+    pub fonts: [Obj; 4]  // plain, bold, italic, bold italic
+    pub cell_w: f64
+    pub cell_h: f64
+    pub base_y: f64      // baseline, measured up from the cell's bottom edge
+    pub family: str
+    pub ligatures: bool
+    pub glass: bool      // the window background is see-through (vim.g.keel_opacity below 1)
+    pub count: u64 = 0   // rows drawn
+    priv colors: Map<i64, Obj> = Map.new()
+    // Reused by every run.
+    priv units: Vec<u16> = []
+    priv map: Vec<u64> = []     // utf16 offset -> column
+    priv wide: Vec<bool> = []
+    priv first_x: Vec<f64> = []
+    priv width: Vec<f64> = []
+}
+
+/// The colours one highlight draws with.
+@derive(Copy) pub struct Paint { pub fg: i64, pub bg: i64, pub sp: i64, pub hl: Hl }
+
+const BOLD: u32 = 2
+const ITALIC: u32 = 1
+/// Little-endian ARGB: premultiplied alpha, or none at all.
+const WITH_ALPHA: u32 = 0x2002
+const NO_ALPHA: u32 = 0x2006
+
+/// How rows are drawn, beside the font. `linespace` is nvim's option: extra points between lines.
+@derive(Copy) pub struct Look { pub linespace: f64, pub scale: f64, pub ligatures: bool, pub glass: bool }
+
+pub fn Raster.new(kit: Kit, spec: FontSpec, look: Look) -> Raster needs { Mac } {
+    let Look { linespace, scale, ligatures, glass } = look
+    let plain = Ct.create_font(ns(spec.name), spec.size, .None)
+    let asked: u32 = (if spec.bold { BOLD } else { 0 }) | (if spec.italic { ITALIC } else { 0 })
+    let fonts: [Obj; 4] = [
+        variant(kit, plain, asked, ligatures), variant(kit, plain, asked | BOLD, ligatures),
+        variant(kit, plain, asked | ITALIC, ligatures), variant(kit, plain, asked | BOLD | ITALIC, ligatures),
+    ]
+    Rt.release(plain)
+    let f = fonts[0]
+    let glyph: [u16; 1] = [0]
+    let adv: [Size; 1] = [Size { w: 0.0, h: 0.0 }]
+    let _ = Ct.glyphs_for(f, [77], mut glyph, 1)
+    let _ = Ct.advances(f, 1, glyph, mut adv, 1)
+    let desc = Ct.descent(f)
+    let lead = Ct.leading(f)
+    let natural = Ct.ascent(f) + desc + lead
+    // Whole points. JetBrainsMono 20 with linespace 2 gives 28, the same cell Rex uses.
+    let cell_h = (natural + linespace).round().max(4.0)
+    let extra = cell_h - natural
+    Raster {
+        kit: kit.clone()
+        scale
+        fonts
+        cell_w: ((adv[0].w * scale).round() / scale).max(1.0)
+        cell_h
+        base_y: ((extra / 2.0 + desc + lead / 2.0) * scale).round() / scale
+        family: text_of(Rt.autorelease(Ct.copy_family(f)))
+        ligatures
+        glass
+    }
+}
+
+/// `plain` with the traits asked for. Without ligatures, `calt` goes off too: JetBrains Mono
+/// builds its ligatures with it.
+priv fn variant(kit: Kit, plain: Obj, traits: u32, ligatures: bool) -> Obj needs { Mac } {
+    let v = if traits == 0 { retained(plain) } else {
+        Ct.create_variant(plain, 0.0, .None, traits, traits) ?? retained(plain)
+    }
+    if ligatures { return v }
+    let off = ns_array([])
+    for tag in ["calt", "liga"] {
+        let d = Ns.dict(Ns.mut_dict_cls())
+        Ns.dict_set(d, ns(tag), kit.ct_tag)
+        Ns.dict_set(d, Ns.number(Ns.number_cls(), 0), kit.ct_value)
+        Ns.array_add(off, d)
+    }
+    let attrs = Ns.dict(Ns.mut_dict_cls())
+    Ns.dict_set(attrs, off, kit.ct_features)
+    let d = Ct.create_descriptor(attrs)
+    let out = Ct.create_font_with(v, 0.0, .None, d)
+    Rt.release(d)
+    Rt.release(v)
+    out
+}
+
+/// Lets go of the fonts and colours.
+pub fn Raster.free(move r: Raster) needs { Mac } {
+    for f in r.fonts { Rt.release(f) }
+    for c in r.colors.values_view() { Rt.release(c) }
+}
+
+/// One channel of 0xRRGGBB, from 0 to 255.
+pub fn channel(rgb: i64, shift: i64) -> f64 { ((rgb >> shift) & 0xff).to_f64() }
+
+/// A solid colour, borrowed from this rasteriser.
+pub fn Raster.color(mut r: Raster, rgb: i64) -> Obj needs { Mac } {
+    if r.colors.lookup(rgb) is .Some(c) { return c }
+    let c = r.kit.create_color(channel(rgb, 16) / 255.0, channel(rgb, 8) / 255.0, channel(rgb, 0) / 255.0, 1.0)
+    r.colors.insert(rgb, c)
+    c
+}
+
+pub fn Model.paint(m: Model, id: u32) -> Paint {
+    let h = m.hl(id)
+    let fg = if h.fg >= 0 { h.fg } else { m.fg }
+    let bg = if h.bg >= 0 { h.bg } else { m.bg }
+    if h.reverse { std.mem.swap(mut fg, mut bg) }
+    Paint { fg, bg, sp: if h.sp >= 0 { h.sp } else { fg }, hl: h }
+}
+
+/// Columns that need drawing. Trailing cells that look like plain background are skipped.
+pub fn Model.used_cols(m: Model, row: [Cell]) -> u64 {
+    let n = row.len()
+    let last: Option<u32> = .None
+    let blank = false
+    while n > 0 {
+        let c = row[n - 1]
+        if c.text != SPACE { break }
+        if last != .Some(c.hl) {
+            last = .Some(c.hl)
+            let p = m.paint(c.hl)
+            blank = c.hl == 0 || (p.bg == m.bg && !p.hl.underline && !p.hl.undercurl && !p.hl.strike)
+        }
+        if !blank { break }
+        n -= 1
+    }
+    // One spare column: icon glyphs are often wider than their cell.
+    if n > 0 && n < row.len() { n + 1 } else { n }
+}
+
+/// winblend and pumblend arrive as `blend` on a float's highlights.
+pub fn Model.has_blend(m: Model, row: [Cell]) -> bool {
+    let last: u32 = 0
+    for c in row {
+        if c.hl != last {
+            last = c.hl
+            if m.hl(c.hl).blend > 0 { return true }
+        }
+    }
+    false
+}
+
+/// Two rows with one hash draw the same picture.
+@overflow(wrap)
+pub fn Model.row_hash(m: Model, row: [Cell], used: u64, clear: bool) -> u64 {
+    let h: u64 = 0x9e37_79b9_7f4a_7c15
+    h = mix(h, m.epoch)
+    h = mix(h, used * 2 + (if clear { 1 } else { 0 }))
+    for i in 0..used {
+        let c = row[i]
+        h = mix(h, (c.text.to_u64() << 32) | c.hl.to_u64())
+    }
+    h
+}
+
+@inline @overflow(wrap)
+priv fn mix(h: u64, v: u64) -> u64 {
+    let x = (h ^ v) * 0xff51_afd7_ed55_8ccd
+    (x ^ (x >> 32)).rotate_left(27) + 0x52dc_e729_a5b1_c6d3
+}
+
+priv fn Raster.context(r: Raster, cols: u64, alpha: bool) -> Option<Obj> needs { Mac } {
+    let w = (cols.to_f64() * r.cell_w * r.scale).round().to_u64()
+    let h = (r.cell_h * r.scale).round().to_u64()
+    if w == 0 || h == 0 { return .None }
+    let ctx = Cg.create_bitmap(.None, w, h, 8, 0, r.kit.space, if alpha { WITH_ALPHA } else { NO_ALPHA })?
+    Cg.scale(ctx, r.scale, r.scale)
+    Cg.smooth_fonts(ctx, false)
+    Cg.text_matrix(ctx, Affine { a: 1.0, b: 0.0, c: 0.0, d: 1.0, tx: 0.0, ty: 0.0 })
+    .Some(ctx)
+}
+
+priv fn finish(ctx: Obj) -> Option<Obj> needs { Mac } {
+    let image = Cg.create_image(ctx)
+    Rt.release(ctx)
+    image
+}
+
+/// A new image of a row's first `used` cells.
+///
+/// `clear`: a blended float row. Each background lets `blend` percent through; the text stays
+/// solid, as in nvim's own compositor. With `glass` on, cells in the default background stay
+/// clear, so the window's see-through background shows. Every other background is drawn as usual.
+pub fn Raster.create_row(mut r: Raster, m: Model, row: [Cell], used: u64, clear: bool) -> Option<Obj> needs { Mac } {
+    let ctx = r.context(used, clear || r.glass)?
+    r.count += 1
+    if !clear && !r.glass {
+        Cg.set_fill(ctx, r.color(m.bg))
+        Cg.fill_rect(ctx, Rect.new(0.0, 0.0, used.to_f64() * r.cell_w, r.cell_h))
+    }
+    let c: u64 = 0
+    while c < used {
+        let hl = row[c].hl
+        let e = c + 1
+        while e < used && row[e].hl == hl { e += 1 }
+        let p = m.paint(hl)
+        let share = if clear { (100 - p.hl.blend).to_f64() / 100.0 } else { 1.0 }
+        r.draw_run(ctx, m, row, c, e, p, clear, share)
+        c = e
+    }
+    finish(ctx)
+}
+
+/// The block cursor: one cell redrawn in the cursor's colours, two cells for a wide character.
+pub fn Raster.create_cursor(mut r: Raster, m: Model, cell: Cell, wide: bool, fg: i64, bg: i64) -> Option<Obj> needs { Mac } {
+    let n: u64 = if wide { 2 } else { 1 }
+    let ctx = r.context(n, false)?
+    let p = Paint { fg, bg, sp: fg, hl: m.hl(cell.hl) }
+    Cg.set_fill(ctx, r.color(bg))
+    Cg.fill_rect(ctx, Rect.new(0.0, 0.0, n.to_f64() * r.cell_w, r.cell_h))
+    let cells = [cell, Cell { text: EMPTY, hl: cell.hl }]
+    r.draw_run(ctx, m, cells[0..n], 0, n, p, true, 1.0)
+    finish(ctx)
+}
+
+/// Draws cells `c..e`, which share one highlight.
+priv fn Raster.draw_run(
+    mut r: Raster, ctx: Obj, m: Model, row: [Cell], c: u64, e: u64, p: Paint, force_bg: bool, bg_alpha: f64,
+) needs { Mac } {
+    let x0 = c.to_f64() * r.cell_w
+    let w = (e - c).to_f64() * r.cell_w
+    if force_bg || p.bg != m.bg {
+        if bg_alpha < 1.0 {
+            let thin = Cg.copy_color_alpha(r.color(p.bg), bg_alpha)
+            Cg.set_fill(ctx, thin)
+            Rt.release(thin)
+        } else {
+            Cg.set_fill(ctx, r.color(p.bg))
+        }
+        Cg.fill_rect(ctx, Rect.new(x0, 0.0, w, r.cell_h))
+    }
+    if r.collect(ctx, m, row, c, e, p) { r.draw_text(ctx, c, e, p) }
+    if p.hl.underline {
+        Cg.set_fill(ctx, r.color(p.sp))
+        Cg.fill_rect(ctx, Rect.new(x0, (r.base_y - 2.5).max(0.0), w, 1.0))
+    }
+    if p.hl.undercurl { r.draw_curl(ctx, x0, w, p.sp) }
+    if p.hl.strike {
+        Cg.set_fill(ctx, r.color(p.fg))
+        Cg.fill_rect(ctx, Rect.new(x0, r.base_y + Ct.x_height(r.fonts[0]) / 2.0, w, 1.0))
+    }
+}
+
+/// Fills `units` with the run's text and `map` with the column of each unit. Shapes drawn by
+/// hand are drawn here and leave a space. True when there is text to set.
+priv fn Raster.collect(mut r: Raster, ctx: Obj, m: Model, row: [Cell], c: u64, e: u64, p: Paint) -> bool needs { Mac } {
+    r.units.clear()
+    r.map.clear()
+    r.wide.clear()
+    let ink = false
+    for i in c..e {
+        let t = row[i].text
+        r.wide.push(t != EMPTY && i + 1 < row.len() && row[i + 1].text == EMPTY)
+        if t == EMPTY { continue }
+        if t == SPACE || (is_shape(t) && r.draw_shape(ctx, t, i.to_f64() * r.cell_w, p.fg)) {
+            r.units.push(32)
+            r.map.push(i)
+            continue
+        }
+        ink = true
+        if t < 0x1_0000 {
+            r.units.push(t.to_u16())
+        } else {
+            std.utf16.utf8_to_utf16_into(m.clusters.text(t), mut r.units)
+        }
+        while r.map.len() < r.units.len() { r.map.push(i) }
+    }
+    ink
+}
+
+/// One font's share of a run.
+priv struct Piece { font: Obj, glyphs: Vec<u16>, at: Vec<Point>, cols: Vec<u64> }
+
+const UNSET: f64 = 1.0e300
+
+priv fn Raster.draw_text(mut r: Raster, ctx: Obj, c: u64, e: u64, p: Paint) needs { Mac } {
+    let font = r.fonts[(if p.hl.bold { 1 } else { 0 }) + (if p.hl.italic { 2 } else { 0 })]
+    let attrs = Ns.dict(Ns.mut_dict_cls())
+    Ns.dict_set(attrs, font, r.kit.ct_font)
+    if !r.ligatures { Ns.dict_set(attrs, Ns.number(Ns.number_cls(), 0), r.kit.ct_ligature) }
+    let text = Cg.create_string16(.None, r.units)
+    let styled = Cg.create_attributed(.None, text, attrs)
+    let line = Ct.create_line(styled)
+    Rt.release(text)
+    Rt.release(styled)
+    Cg.set_fill(ctx, r.color(p.fg))
+
+    let n = e - c
+    r.first_x.clear()
+    r.width.clear()
+    for _i in 0..n {
+        r.first_x.push(UNSET)
+        r.width.push(0.0)
+    }
+    let pieces: Vec<Piece> = []
+    let runs = Ct.runs(line)
+    for k in 0..Cg.array_len(runs) {
+        let run = Cg.array_at(runs, k)
+        let len = Ct.run_len(run).to_u64()
+        if len == 0 { continue }
+        let glyphs: Vec<u16> = Vec.filled(len, 0)
+        let at: Vec<Point> = Vec.filled(len, Point { x: 0.0, y: 0.0 })
+        let adv: Vec<Size> = Vec.filled(len, Size { w: 0.0, h: 0.0 })
+        let idx: Vec<i64> = Vec.filled(len, 0)
+        let all = Range { at: 0, len: 0 }
+        Ct.run_glyphs(run, all, mut glyphs)
+        Ct.run_positions(run, all, mut at)
+        Ct.run_advances(run, all, mut adv)
+        Ct.run_indices(run, all, mut idx)
+        let cols: Vec<u64> = Vec.with_capacity(len)
+        for i in 0..len {
+            let unit = idx[i]
+            let col = (if unit >= 0 && unit.to_u64() < r.map.len() { r.map[unit.to_u64()] } else { e - 1 }) - c
+            cols.push(col)
+            r.first_x[col] = r.first_x[col].min(at[i].x)
+            r.width[col] += adv[i].w
+        }
+        pieces.push(Piece { font: Cg.dict_get(Ct.run_attrs(run), r.kit.ct_font) ?? font, glyphs, at, cols })
+    }
+    for pc in mut pieces {
+        for i in 0..pc.glyphs.len() {
+            let col = pc.cols[i]
+            // Pin every glyph to its own cell. Fallback fonts have other advances, so a glyph
+            // narrower than its cell (or its two cells) sits in the middle.
+            let span = (if r.wide[col] { 2.0 } else { 1.0 }) * r.cell_w
+            let slack = (span - r.width[col]).max(0.0) / 2.0
+            let dx = (slack * r.scale).round() / r.scale
+            pc.at[i] = Point {
+                x: (c + col).to_f64() * r.cell_w + dx + (pc.at[i].x - r.first_x[col])
+                y: r.base_y + pc.at[i].y
+            }
+        }
+        Ct.draw_glyphs(pc.font, pc.glyphs, pc.at, pc.glyphs.len(), ctx)
+    }
+    Rt.release(line)
+}
+
+priv fn Raster.draw_curl(mut r: Raster, ctx: Obj, x0: f64, w: f64, rgb: i64) needs { Mac } {
+    Cg.set_stroke(ctx, r.color(rgb))
+    Cg.set_line_width(ctx, 1.0)
+    let yb = (r.base_y - 3.0).max(1.5)
+    let half = r.cell_w / 2.0
+    let x = x0
+    let up = true
+    Cg.move_to(ctx, x, yb)
+    while x < x0 + w - 0.01 {
+        Cg.quad_to(ctx, x + half / 2.0, yb + (if up { 2.0 } else { -2.0 }), x + half, yb)
+        x += half
+        up = !up
+    }
+    Cg.stroke_path(ctx)
+}

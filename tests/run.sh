@@ -1,5 +1,5 @@
 #!/bin/bash
-# tests/run.sh : build, self-test, then headless snapshot cases. No window ever shows.
+# tests/run.sh : build, unit tests, then headless snapshot cases. No window ever shows.
 # UPDATE=1 tests/run.sh rewrites the golden pixel hashes in tests/golden.
 set -e
 T=$(cd "$(dirname "$0")" && pwd)
@@ -10,7 +10,7 @@ KEEL="$ROOT/build/Keel.app/Contents/MacOS/Keel"
 [ "$NOBUILD" = 1 ] || sh "$ROOT/build.sh" > /dev/null
 rm -rf "$OUT"
 mkdir -p "$OUT"
-"$KEEL" --selftest
+(cd "$ROOT" && blood test)
 
 # An open event can carry any file name. This one tries to be a command.
 ODD="$OUT/a|b \"c\" \$(touch pwned) ;d.txt"

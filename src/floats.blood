@@ -1,0 +1,479 @@
+/// A float's shape, its shadow, and what it stands on.
+namespace keel
+
+/// The lines a float border is drawn with. Anything else on the border ring (a title, a footer,
+/// a scrollbar) keeps its whole cell.
+priv fn is_border(c: Cell) -> bool {
+    match c.text {
+        0x2500 | 0x2502 | 0x256d | 0x256e | 0x2570 | 0x256f | 0x250c | 0x2510 | 0x2514 | 0x2518 => true
+        _ => false
+    }
+}
+
+@derive(Eq)
+pub struct ShapeKey { radius: f64, size: Size, scale: f64, chips: Vec<Rect>, clear: bool, bg: i64, glass: bool }
+
+/// A float drawn with a box border takes the shape of that border. Corners nvim draws round are
+/// cut round, and the shadow follows the same shape. The half cells outside the line show the
+/// background of what is under them, as in a terminal with a transparent border, so no sliver of
+/// the text underneath peeks out. A title on the border stays whole, like a tab on the edge.
+pub fn GridView.shape_float(mut v: GridView, m: Model, g: Grid, mut r: Raster) needs { Mac } {
+    let size = r.grid_size(g)
+    let radius = border_radius(g, r)
+    let chips: Vec<Rect> = if radius >= 0.0 { border_chips(g, r) } else { [] }
+    let key = ShapeKey { radius, size, scale: r.scale, chips, clear: v.clear, bg: m.bg, glass: r.glass }
+    if v.shape is .Some(old) {
+        if old == key { return }
+    }
+    let full = Rect.new(0.0, 0.0, size.w, size.h)
+    set_path(mut v.shape_path, if radius >= 0.0 { .Some(create_outline(key, r)) } else { .None })
+    v.apply_mask(g, r)
+    let outline = if v.shape_path is .Some(p) { retained(p) } else { Cg.create_rect_path(full, .None) }
+    Ca.set_shadow_path(v.shade, .Some(outline))
+    // With glass on, a float may be see-through inside. Its shadow then falls only outside its
+    // shape, so the float is not darkened from below.
+    if r.glass {
+        let around = Cg.create_path()
+        Cg.path_add_rect(around, .None, Rect.new(-80.0, -80.0, size.w + 160.0, size.h + 160.0))
+        Cg.path_add_path(around, .None, outline)
+        let mask = r.kit.shape_layer(full, around)
+        Ca.set_fill_rule(mask, ns("even-odd"))
+        Ca.set_mask(v.shade, .Some(mask))
+        Rt.release(around)
+    } else {
+        Ca.set_mask(v.shade, .None)
+    }
+    Rt.release(outline)
+    Ca.set_frame(v.plate, full)
+    Ca.set_frame(v.shade, full)
+    // A see-through float shows what is under it, so it gets no plate.
+    Ca.set_hidden(v.plate, radius < 0.0 || v.clear)
+    let under: Option<Obj> = if r.glass { .None } else { .Some(r.color(m.bg)) }
+    Ca.set_bg(v.plate, under)
+    Ca.set_contents(v.plate, .None)
+    v.plate_colors = []
+    let black = r.color(0)
+    Ca.set_shadow_color(v.shade, black)
+    Ca.set_shadow_radius(v.shade, 14.0)
+    Ca.set_shadow_offset(v.shade, Size { w: 0.0, h: -5.0 })
+    // A shadow under a see-through float would darken what shows through it. A float under three
+    // columns wide is a scrollbar or a gutter beside another float, and its own shadow would
+    // only smudge that one. `arrange` decides whether the float casts it at all.
+    v.shadow_base = if g.cols < 3 { 0.0 } else if v.clear { 0.12 } else { 0.36 }
+    v.shape = .Some(key)
+    v.frost_key = .None
+}
+
+/// Half a cell for round corners, zero for square ones, -1 without a border.
+priv fn border_radius(g: Grid, r: Raster) -> f64 {
+    if g.rows < 3 || g.cols < 3 { return -1.0 }
+    let corners = (g.at(0, 0).text, g.at(0, g.cols - 1).text, g.at(g.rows - 1, 0).text, g.at(g.rows - 1, g.cols - 1).text)
+    if corners == (0x256du32, 0x256eu32, 0x2570u32, 0x256fu32) { return r.cell_w / 2.0 }
+    if corners == (0x250cu32, 0x2510u32, 0x2514u32, 0x2518u32) { return 0.0 }
+    -1.0
+}
+
+/// Runs of cells on the border ring that are not border lines, as rectangles.
+priv fn border_chips(g: Grid, r: Raster) -> Vec<Rect> {
+    let out: Vec<Rect> = []
+    let size = r.grid_size(g)
+    let last = g.cols - 1
+    let bottom = g.rows - 1
+    for side in [(0i64, size.h - r.cell_h), (bottom, 0.0f64)] {
+        let c: i64 = 1
+        while c < last {
+            let from = c
+            while c < last && !is_border(g.at(side.0, c)) { c += 1 }
+            if c > from { out.push(Rect.new(from.to_f64() * r.cell_w, side.1, (c - from).to_f64() * r.cell_w, r.cell_h)) }
+            c += 1
+        }
+    }
+    for side in [(0i64, 0.0f64), (last, size.w - r.cell_w)] {
+        let y: i64 = 1
+        while y < bottom {
+            let from = y
+            while y < bottom && !is_border(g.at(y, side.0)) { y += 1 }
+            if y > from { out.push(Rect.new(side.1, size.h - y.to_f64() * r.cell_h, r.cell_w, (y - from).to_f64() * r.cell_h)) }
+            y += 1
+        }
+    }
+    out
+}
+
+/// The panel inside the border lines, joined with every chip.
+priv fn create_outline(k: ShapeKey, r: Raster) -> Obj needs { Mac } {
+    // Where `draw_shape` draws the lines: the middle of the edge cells.
+    let t = line_width(k.scale)
+    let panel = Rect.new(line_at(r.cell_w, k.scale), line_at(r.cell_h, k.scale), k.size.w - r.cell_w + t, k.size.h - r.cell_h + t)
+    let want = if k.radius > 0.0 { k.radius + t / 2.0 } else { 0.0 }
+    let round = want.min(panel.w / 2.0).min(panel.h / 2.0)
+    let shape = Cg.create_round_path(panel, round, round, .None)
+    for c in k.chips {
+        let cr = (4.0f64).min(c.w / 2.0).min(c.h / 2.0)
+        let chip = Cg.create_round_path(c, cr, cr, .None)
+        let joined = Cg.create_union(shape, chip, false)
+        Rt.release(chip)
+        Rt.release(shape)
+        shape = joined
+    }
+    shape
+}
+
+pub fn Kit.shape_layer(k: Kit, frame: Rect, path: Obj) -> Obj needs { Mac } {
+    let l = k.quiet(Ca.layer(Ca.shape_cls()))
+    Ca.set_frame(l, frame)
+    Ca.set_path(l, path)
+    l
+}
+
+/// What of a grid shows: its border's shape, less where solid floats above hide it.
+priv fn GridView.apply_mask(v: GridView, g: Grid, r: Raster) needs { Mac } {
+    let size = r.grid_size(g)
+    let full = Rect.new(0.0, 0.0, size.w, size.h)
+    if v.shape_path is .None && v.cut is .None {
+        Ca.set_mask(v.root, .None)
+        Ca.set_mask(v.dim, .None)
+        return
+    }
+    let path = if v.shape_path is .Some(p) { retained(p) } else { Cg.create_rect_path(full, .None) }
+    if v.cut is .Some(cut) {
+        let left = Cg.create_difference(path, cut, false)
+        Rt.release(path)
+        path = left
+    }
+    for l in [v.root, v.dim] { Ca.set_mask(l, .Some(r.kit.shape_layer(full, path))) }
+    Rt.release(path)
+}
+
+/// A grid that is no longer a float goes back to a plain rectangle.
+pub fn GridView.unshape(mut v: GridView, g: Grid, r: Raster) needs { Mac } {
+    v.shape = .None
+    set_path(mut v.shape_path, .None)
+    v.apply_mask(g, r)
+    Ca.set_hidden(v.plate, true)
+    Ca.set_shadow_opacity(v.shade, 0.0)
+    Ca.set_shadow_path(v.shade, .None)
+    Ca.set_mask(v.shade, .None)
+    v.shadow = 0.0
+    v.thaw()
+}
+
+// MARK: what a float stands on
+
+/// Rows r0..r1 and columns c0..c1, in screen cells.
+@derive(Copy) priv struct Span { r0: i64, c0: i64, r1: i64, c1: i64 }
+
+priv fn Span.of(g: Grid) -> Span { Span { r0: g.row, c0: g.col, r1: g.row + g.rows, c1: g.col + g.cols } }
+priv fn Span.holds(s: Span, o: Span) -> bool { o.r0 >= s.r0 && o.c0 >= s.c0 && o.r1 <= s.r1 && o.c1 <= s.c1 }
+priv fn Span.meet(s: Span, o: Span) -> Option<Span> {
+    let m = Span { r0: std.num.max(s.r0, o.r0), c0: std.num.max(s.c0, o.c0), r1: std.num.min(s.r1, o.r1), c1: std.num.min(s.c1, o.c1) }
+    if m.r0 >= m.r1 || m.c0 >= m.c1 { .None } else { .Some(m) }
+}
+
+/// A grid on screen: its place in `Model.grids` and in the views.
+@derive(Copy) priv struct Live { g: u64, v: u64 }
+
+/// The screen and everything on it, as the last roles were worked out from.
+pub struct Roles { priv key: Vec<i64> = [] }
+
+pub fn Roles.forget(mut k: Roles) { k.key = [] }
+
+/// A float's shadow and the colour of its cut-away edge depend on what is under it.
+/// - A float hidden under higher floats (a picker's empty root box) casts nothing.
+/// - A float inside an opaque float below it is part of that panel: no shadow.
+/// - A float as wide as the split it sits in is docked there (a sidebar's list or prompt): no shadow.
+/// - A float over the whole editor is a backdrop, and one across its whole width on the top or
+///   bottom edge is a bar (a cmdline): no shadow.
+/// - The cut-away edge shows the background of what is under it: a dimmed backdrop, a sidebar's
+///   own colour, an inactive split's fade. A hidden float is looked through. Text under the edge
+///   stays hidden, so no half glyph peeks out.
+///
+/// Runs on every flush, scrolling included. With no float on screen it does nothing.
+pub fn arrange(mut roles: Roles, mut views: Vec<GridView>, m: Model, r: Raster, screen: (i64, i64), blur: i64) needs { Mac } {
+    let live: Vec<Live> = []
+    for vi in 0..views.len() {
+        if m.find(views[vi].id) is .Some(gi) {
+            if !m.grids[gi].hidden && m.grids[gi].kind != .None { live.push(Live { g: gi, v: vi }) }
+        }
+    }
+    let any = false
+    for l in live { any = any || views[l.v].is_float }
+    if !any {
+        if roles.key.is_empty() { return }
+        roles.forget()
+        for vi in 0..views.len() {
+            if views[vi].cut is .None { continue }
+            set_path(mut views[vi].cut, .None)
+            if m.find(views[vi].id) is .Some(gi) { views[vi].apply_mask(m.grids[gi], r) }
+        }
+        return
+    }
+    let key: Vec<i64> = [screen.0, screen.1, if r.glass { 1 } else { 0 }, (r.cell_w * 64.0).to_i64(), (r.cell_h * 64.0).to_i64()]
+    live.sort_by_key { l => m.grids[l.g].id }
+    for l in live {
+        let g = m.grids[l.g]
+        key.append_move([g.id, g.row, g.col, g.cols, g.rows, g.z, if views[l.v].clear { 1 } else { 0 }])
+    }
+    if key != roles.key {
+        roles.key = key
+        assign(mut views, m, live, screen)
+        cut_under(mut views, m, r, live)
+    }
+    // Top first.
+    let below = live.clone()
+    below.sort_by_key { l => -m.grids[l.g].z }
+    for l in live {
+        if !views[l.v].is_float { continue }
+        let want: f32 = if views[l.v].flat { 0.0 } else { views[l.v].shadow_base }
+        if views[l.v].shadow != want {
+            views[l.v].shadow = want
+            Ca.set_shadow_opacity(views[l.v].shade, want)
+        }
+        if views[l.v].has_plate() { paint_plate(mut views, m, r, l, below) }
+        views[l.v].apply_frost(m.grids[l.g], r, blur)
+    }
+}
+
+/// A shaped, solid float has a plate.
+pub fn GridView.has_plate(v: GridView) -> bool {
+    let .Some(s) = v.shape else { return false }
+    s.radius >= 0.0 && !s.clear
+}
+
+priv fn assign(mut views: Vec<GridView>, m: Model, live: Vec<Live>, screen: (i64, i64)) {
+    for l in live {
+        if views[l.v].is_float { views[l.v].covered = is_covered(views, m, live, l) }
+    }
+    let all = Span { r0: 0, c0: 0, r1: screen.0, c1: screen.1 }
+    // The rows the splits use. Above is the tab line; below, statuslines and the cmdline.
+    let top: Option<i64> = .None
+    let bottom: Option<i64> = .None
+    for l in live {
+        let g = m.grids[l.g]
+        if g.kind != .Window || g.id == 1 { continue }
+        let s = Span.of(g)
+        top = .Some(std.num.min(top ?? s.r0, s.r0))
+        bottom = .Some(std.num.max(bottom ?? s.r1, s.r1))
+    }
+    for l in live {
+        if !views[l.v].is_float { continue }
+        let g = m.grids[l.g]
+        let s = Span.of(g)
+        // A bar across the whole editor on its top or bottom edge sits flat, like a statusline.
+        let bar = s.c0 <= 0 && s.c1 >= all.c1 && (s.r0 <= (top ?? 0) || s.r1 >= (bottom ?? all.r1))
+        let flat = views[l.v].covered || s.holds(all) || bar
+        for o in live {
+            if flat { break }
+            let og = m.grids[o.g]
+            if o.v == l.v || !Span.of(og).holds(s) { continue }
+            if views[o.v].is_float {
+                flat = og.z < g.z && !views[o.v].covered && !views[o.v].clear
+            } else if og.kind == .Window && og.id != 1 {
+                flat = og.col == g.col && og.cols == g.cols
+            }
+        }
+        views[l.v].flat = flat
+    }
+}
+
+/// Every cell of the float lies under an opaque float drawn above it.
+priv fn is_covered(views: Vec<GridView>, m: Model, live: Vec<Live>, l: Live) -> bool {
+    let g = m.grids[l.g]
+    let s = Span.of(g)
+    let hit: Vec<bool> = []
+    for o in live {
+        let og = m.grids[o.g]
+        if !views[o.v].is_float || views[o.v].clear || og.z <= g.z { continue }
+        let .Some(both) = s.meet(Span.of(og)) else { continue }
+        if hit.is_empty() { hit = Vec.filled<bool>((g.rows * g.cols).to_u64(), false) }
+        for r in both.r0..both.r1 {
+            for c in both.c0..both.c1 { hit[((r - s.r0) * g.cols + (c - s.c0)).to_u64()] = true }
+        }
+    }
+    !hit.is_empty() && !hit.contains(false)
+}
+
+/// With glass on, a grid's default background is clear, so a grid under a solid float would show
+/// through that float. Each grid is cut where solid floats above cover it, as nvim's own
+/// compositor would leave only the float there. A blended float cuts nothing: what is under it is
+/// meant to show.
+priv fn cut_under(mut views: Vec<GridView>, m: Model, r: Raster, live: Vec<Live>) needs { Mac } {
+    for l in live {
+        let g = m.grids[l.g]
+        let s = Span.of(g)
+        let cut: Option<Obj> = .None
+        if r.glass {
+            for f in live {
+                let fg = m.grids[f.g]
+                if f.v == l.v || !views[f.v].is_float || views[f.v].clear || fg.z <= g.z { continue }
+                let .Some(b) = s.meet(Span.of(fg)) else { continue }
+                let p = Cg.create_rect_path(Rect.new(
+                    (b.c0 - s.c0).to_f64() * r.cell_w, r.grid_size(g).h - (b.r1 - s.r0).to_f64() * r.cell_h,
+                    (b.c1 - b.c0).to_f64() * r.cell_w, (b.r1 - b.r0).to_f64() * r.cell_h), .None)
+                if cut is .Some(old) {
+                    let joined = Cg.create_union(old, p, false)
+                    Rt.release(p)
+                    Rt.release(old)
+                    cut = .Some(joined)
+                } else {
+                    cut = .Some(p)
+                }
+            }
+        }
+        if cut is .None && views[l.v].cut is .None { continue }
+        set_path(mut views[l.v].cut, cut)
+        views[l.v].apply_mask(g, r)
+    }
+}
+
+/// The plate is one pixel per cell. Only the border ring shows; the rest is masked.
+priv fn paint_plate(mut views: Vec<GridView>, m: Model, r: Raster, l: Live, by_z: Vec<Live>) needs { Mac } {
+    let g = m.grids[l.g]
+    if g.rows <= 0 || g.cols <= 0 { return }
+    let under: Vec<Live> = []
+    for o in by_z {
+        if o.v != l.v && m.grids[o.g].z < g.z && !views[o.v].covered {
+            if views[o.v].base_hl is .None { views[o.v].base_hl = .Some(common_hl(m.grids[o.g])) }
+            under.push(o)
+        }
+    }
+    let colors: Vec<u32> = Vec.filled((g.rows * g.cols).to_u64(), 0)
+    for row in 0..g.rows {
+        let edge = row == 0 || row == g.rows - 1
+        let c: i64 = 0
+        while c < g.cols {
+            colors[(row * g.cols + c).to_u64()] = surface(views, m, r, g.row + row, g.col + c, under)
+            c = if edge || c == g.cols - 1 { c + 1 } else { g.cols - 1 }
+        }
+    }
+    if colors == views[l.v].plate_colors { return }
+    if create_plate(colors, g.cols.to_u64(), g.rows.to_u64(), r.kit) is .Some(image) {
+        Ca.set_contents(views[l.v].plate, .Some(image))
+        Rt.release(image)
+    }
+    views[l.v].plate_colors = colors
+}
+
+/// The background a screen cell shows from the grids in `under` (top first): each grid's own
+/// background, an inactive split's fade, a blended float's share. The result is premultiplied
+/// ARGB. With glass on, the default background is clear, so a veil over it keeps only its own share.
+priv fn surface(views: Vec<GridView>, m: Model, r: Raster, row: i64, col: i64, under: Vec<Live>) -> u32 {
+    let veils: Vec<(i64, f64)> = []
+    let base: (i64, f64) = if r.glass { (0, 0.0) } else { (m.bg, 1.0) }
+    for o in under {
+        let g = m.grids[o.g]
+        let y = row - g.row
+        let x = col - g.col
+        if y < 0 || x < 0 || y >= g.rows || x >= g.cols { continue }
+        let p = m.paint(views[o.v].base_hl ?? 0)
+        // An inactive split's dim layer lies over its own background.
+        if g.kind == .Window && views[o.v].dim_to > 0.0 { veils.push((m.bg, views[o.v].dim_to.to_f64())) }
+        let a = if views[o.v].is_float && views[o.v].clear { (100 - p.hl.blend).to_f64() / 100.0 } else { 1.0 }
+        if a >= 1.0 {
+            base = if r.glass && p.bg == m.bg { (0, 0.0) } else { (p.bg, 1.0) }
+            break
+        }
+        veils.push((p.bg, a))
+    }
+    let parts: [f64; 3] = [channel(base.0, 16) * base.1, channel(base.0, 8) * base.1, channel(base.0, 0) * base.1]
+    let shifts: [i64; 3] = [16, 8, 0]
+    let alpha = base.1
+    let i = veils.len()
+    while i > 0 {
+        i -= 1
+        let (rgb, a) = veils[i]
+        for k in 0..3u64 { parts[k] = (channel(rgb, shifts[k]) * a + parts[k] * (1.0 - a)).round() }
+        alpha = a + alpha * (1.0 - a)
+    }
+    ((alpha * 255.0).round().to_u32() << 24) | (parts[0].round().to_u32() << 16)
+        | (parts[1].round().to_u32() << 8) | parts[2].round().to_u32()
+}
+
+/// A grid's own background: the highlight most rows end in. A cursor line or a coloured
+/// statusline section does not change it. Worked out only when a plate asks.
+priv fn common_hl(g: Grid) -> u32 {
+    let votes: Map<u32, u64> = Map.new()
+    if g.cols > 0 {
+        for row in 0..g.rows {
+            let i = votes.ensure(g.at(row, g.cols - 1).hl, 0)
+            votes.with_value_mut(i) { mut n => n += 1 }
+        }
+    }
+    let best: (u32, u64) = (0, 0)
+    for kv in move votes.entries() {
+        if kv.1 > best.1 || (kv.1 == best.1 && kv.0 < best.0) { best = kv }
+    }
+    best.0
+}
+
+priv fn create_plate(colors: Vec<u32>, cols: u64, rows: u64, kit: Kit) -> Option<Obj> needs { Mac } {
+    let bytes: Vec<u8> = Vec.with_capacity(colors.len() * 4)
+    for c in colors { bytes.push_u32_le(c) }
+    let data = Cg.create_data(.None, bytes)
+    defer Rt.release(data)
+    let provider = Cg.create_provider(data)?
+    defer Rt.release(provider)
+    Cg.create_raw_image(cols, rows, 8, 32, cols * 4, kit.space, WITH_ALPHA, provider, .None, false, 0)
+}
+
+/// The colours on a plate's border ring, the only part of it that shows. A solid colour reads as
+/// 0xRRGGBB; a see-through one keeps its alpha, as 0xAARRGGBB.
+pub fn GridView.plate_ring(v: GridView, g: Grid) -> Vec<u32> {
+    let out: Vec<u32> = []
+    let cols = g.cols.to_u64()
+    let rows = g.rows.to_u64()
+    if cols == 0 || v.plate_colors.len() != cols * rows { return out }
+    for i in 0..v.plate_colors.len() {
+        let on_ring = i / cols == 0 || i / cols == rows - 1 || i % cols == 0 || i % cols == cols - 1
+        let c = v.plate_colors[i]
+        let shown = if (c >> 24) == 0xff { c & 0xffffff } else { c }
+        if on_ring && !out.contains(shown) { out.push(shown) }
+    }
+    out.sort()
+    out
+}
+
+/// vim.g.keel_blur also frosts what shows through a blended float. The blur is the window
+/// server's own, the one macOS menus use. It is not public API, so it is looked up by name; when
+/// it is missing nothing is blurred.
+priv fn GridView.apply_frost(mut v: GridView, g: Grid, r: Raster, blur: i64) needs { Mac } {
+    if blur <= 0 || !v.clear || v.covered {
+        v.thaw()
+        return
+    }
+    if v.frost is .None {
+        let .Some(cls) = Rt.get_class(c"CABackdropLayer") else { return }
+        let l = r.kit.quiet(Ca.layer(cls))
+        Ca.set_z(l, -0.5)
+        Ca.insert_below(v.wrapper, l, v.root)
+        v.frost = .Some(l)
+    }
+    let .Some(f) = v.frost else { return }
+    let size = r.grid_size(g)
+    let full = Rect.new(0.0, 0.0, size.w, size.h)
+    if v.frost_key == .Some((blur, full)) { return }
+    v.frost_key = .Some((blur, full))
+    Ca.set_hidden(f, false)
+    Ca.set_frame(f, full)
+    let path = if v.shape_path is .Some(p) { retained(p) } else { Cg.create_rect_path(full, .None) }
+    Ca.set_mask(f, .Some(r.kit.shape_layer(full, path)))
+    Rt.release(path)
+    let filter = blur_filter(blur)
+    let list: Option<Obj> = if filter is .Some(o) { .Some(ns_array([o])) } else { .None }
+    Ca.set_filters(f, list)
+}
+
+priv fn GridView.thaw(mut v: GridView) needs { Mac } {
+    if v.frost_key is .None { return }
+    v.frost_key = .None
+    if v.frost is .Some(f) { Ca.set_hidden(f, true) }
+}
+
+priv fn blur_filter(radius: i64) -> Option<Obj> needs { Mac } {
+    let cls = Rt.get_class(c"CAFilter")?
+    let make = Rt.sel(c"filterWithType:")
+    if !Ns.responds(cls, make) { return .None }
+    let f = Rt.send_obj(cls, make, ns("gaussianBlur"))?
+    Ns.set_value(f, Ns.number(Ns.number_cls(), radius), ns("inputRadius"))
+    .Some(f)
+}

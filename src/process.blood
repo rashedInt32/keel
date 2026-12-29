@@ -1,0 +1,191 @@
+/// Child processes, pipes and dispatch sources. Everything reports to the main queue; no call
+/// here waits.
+namespace keel
+
+@derive(Copy) pub struct Child { pub pid: i32, pub to: i32, pub from: i32, pub err: i32 }
+
+const EAGAIN: i32 = 35
+const EINTR: i32 = 4
+const SIGPIPE: i32 = 13
+pub const SIGUSR1: i32 = 30
+pub const SIGUSR2: i32 = 31
+pub const SIGTERM: i32 = 15
+pub const SIGKILL: i32 = 9
+
+pub fn ignore_signal(sig: i32) needs { Mac } { let _ = Px.signal(sig, 1) }
+
+/// A pipe as (read end, write end). `ours` is the end Keel keeps, and it never blocks.
+priv fn make_pipe(ours: u64) -> Option<(i32, i32)> needs { Mac } {
+    let fds: [i32; 2] = [-1, -1]
+    if Px.pipe(mut fds) != 0 { return .None }
+    let nonblocking: i64 = 4
+    let _ = Px.fcntl(fds[ours], 4, nonblocking)
+    .Some((fds[0], fds[1]))
+}
+
+/// Starts `path` in `cwd` with exactly `args` and `env`: an argument array, never a shell
+/// string, so file names cannot become commands. The child gets its own process group, default
+/// signals, and no descriptor of ours but the three pipes. With `quiet`, it reads and complains
+/// to /dev/null. `.Err` says why it did not start.
+pub fn start(path: str, args: Vec<str>, cwd: Option<str>, env: Map<str, str>, quiet: bool) -> Result<Child, str> needs { Mac } {
+    ignore_signal(SIGPIPE)
+    let input = if quiet { (-1i32, -1i32) } else { make_pipe(1) ?? return .Err("no pipe") }
+    let output = make_pipe(0) ?? return .Err("no pipe")
+    let errors = if quiet { (-1i32, -1i32) } else { make_pipe(0) ?? return .Err("no pipe") }
+    let pid: [i32; 1] = [0]
+    let code = provide { std.mem.Arena } {
+        try { spawn(mut pid, path, args, cwd, env, input.0, output.1, errors.1)? } catch { std.Malformed { .. } => 22 }
+    }
+    for fd in [input.0, output.1, errors.1] { close_fd(fd) }
+    if code != 0 {
+        for fd in [input.1, output.0, errors.0] { close_fd(fd) }
+        let why = match Px.describe(code) {
+            .Some(c) => c.to_str() ?? "error $code"
+            .None => "error $code"
+        }
+        return .Err(why)
+    }
+    .Ok(Child { pid: pid[0], to: input.1, from: output.0, err: errors.0 })
+}
+
+priv fn spawn(
+    mut pid: [i32], path: str, args: Vec<str>, cwd: Option<str>, env: Map<str, str>, input: i32, output: i32, errors: i32,
+) -> i32 needs { Mac, std.mem.Arena } fails { std.Malformed } {
+    let argv: Vec<u64> = [std.ffi.CStr.from_str(path)?.as_ptr()]
+    for a in args { argv.push(std.ffi.CStr.from_str(a)?.as_ptr()) }
+    argv.push(0)
+    let envp: Vec<u64> = []
+    for kv in move env.entries() {
+        // A value with a NUL in it cannot cross into a C environment.
+        if kv.0.contains("\0") || kv.1.contains("\0") { continue }
+        envp.push(std.ffi.CStr.from_str("${kv.0}=${kv.1}")?.as_ptr())
+    }
+    envp.push(0)
+
+    let acts: [u64; 1] = [0]
+    let _ = Px.actions_init(mut acts)
+    defer { let _ = Px.actions_end(mut acts) }
+    if input >= 0 { let _ = Px.actions_dup(mut acts, input, 0) } else { let _ = Px.actions_open(mut acts, 0, c"/dev/null", 0, 0) }
+    let _ = Px.actions_dup(mut acts, output, 1)
+    if errors >= 0 { let _ = Px.actions_dup(mut acts, errors, 2) } else { let _ = Px.actions_open(mut acts, 2, c"/dev/null", 1, 0) }
+    if cwd is .Some(dir) { let _ = Px.actions_chdir(mut acts, std.ffi.CStr.from_str(dir)?) }
+
+    let attr: [u64; 1] = [0]
+    let _ = Px.attr_init(mut attr)
+    defer { let _ = Px.attr_end(mut attr) }
+    // A group of its own, every signal back to its default, none blocked, and every descriptor
+    // not named above closed.
+    let _ = Px.attr_flags(mut attr, 0x400e)
+    let _ = Px.attr_group(mut attr, 0)
+    let _ = Px.attr_defaults(mut attr, [0xffff_ffffu32])
+    let _ = Px.attr_mask(mut attr, [0u32])
+    Px.spawn(mut pid, std.ffi.CStr.from_str(path)?, acts, attr, argv, envp)
+}
+
+pub fn close_fd(fd: i32) needs { Mac } {
+    if fd >= 0 { let _ = Px.close(fd) }
+}
+
+@derive(Copy) pub enum Got { Bytes, Nothing, End }
+
+/// Reads what is there into `buf`, replacing it. At most one buffer full.
+pub fn read_some(fd: i32, mut buf: Vec<u8>) -> Got needs { Mac, std.Unsafe } {
+    let size: u64 = 256 * 1024
+    buf.resize_u8(size, 0)
+    let n = Px.read(fd, mut buf, size)
+    if n > 0 {
+        buf.truncate(n.to_u64())
+        return .Bytes
+    }
+    buf.clear()
+    if n < 0 {
+        let e = Px.errno_at().read()
+        if e == EAGAIN || e == EINTR { return .Nothing }
+    }
+    .End
+}
+
+/// Writes what fits. The count, or `.None` when the other end is gone.
+pub fn write_some(fd: i32, bytes: [u8]) -> Option<u64> needs { Mac, std.Unsafe } {
+    if bytes.len() == 0 { return .Some(0) }
+    let n = Px.write(fd, bytes, bytes.len())
+    if n >= 0 { return .Some(n.to_u64()) }
+    let e = Px.errno_at().read()
+    if e == EAGAIN || e == EINTR { .Some(0) } else { .None }
+}
+
+/// The exit of `pid`, once it has one: its status, and whether a signal ended it.
+@derive(Copy) pub struct Exit { pub status: i32, pub signaled: bool }
+
+pub fn reap(pid: i32) -> Option<Exit> needs { Mac } {
+    let st: [i32; 1] = [0]
+    if Px.wait(pid, mut st, 1) != pid { return .None }
+    let sig = st[0] & 0x7f
+    if sig != 0 { return .Some(Exit { status: sig, signaled: true }) }
+    .Some(Exit { status: (st[0] >> 8) & 0xff, signaled: false })
+}
+
+// MARK: dispatch sources
+
+/// What a source watches. It travels in the source's context word with an id and a descriptor.
+@derive(Copy, Eq) pub enum Watch { Output, Errors, Writable, Exit, Probe, Signal, Beat, Repeat }
+
+const WATCHES: [Watch; 8] = [.Output, .Errors, .Writable, .Exit, .Probe, .Signal, .Beat, .Repeat]
+
+@derive(Copy) pub struct Tag { pub watch: Watch, pub id: u64, pub fd: i32 }
+
+priv fn Tag.word(t: Tag) -> u64 {
+    let kind: u64 = 0
+    for i in 0..WATCHES.len() {
+        if WATCHES[i] == t.watch { kind = i }
+    }
+    (t.id << 32) | ((t.fd + 1).to_u64() << 8) | kind
+}
+
+pub fn Tag.of_word(w: u64) -> Tag {
+    Tag { watch: WATCHES[w & 7], id: w >> 32, fd: ((w >> 8) & 0xff_ffff).to_i32() - 1 }
+}
+
+/// Watches a descriptor, a process or a signal. The source owns `fd` and closes it once it has
+/// stopped for good. End it with `unwatch`.
+pub fn watch(t: Tag, handle: u64) -> Option<Obj> needs { Mac } {
+    let (kind, mask): (std.ffi.Ptr<u8>, u64) = match t.watch {
+        .Output | .Errors | .Probe => (Px.on_read(), 0)
+        .Writable => (Px.on_write(), 0)
+        .Exit => (Px.on_proc(), 0x8000_0000)
+        .Signal => (Px.on_signal(), 0)
+        .Beat | .Repeat => (Px.on_timer(), 0)
+    }
+    let s = Px.new_source(kind, handle, mask, Px.main_queue())?
+    Px.set_context(s, t.word())
+    Px.on_event(s, Calls.source_fired())
+    Px.on_cancel(s, Calls.source_ended())
+    if t.watch != .Beat && t.watch != .Repeat { Px.resume(s) }
+    .Some(s)
+}
+
+/// A timer that fires every `seconds`, the first time after one period.
+pub fn watch_timer(t: Tag, seconds: f64) -> Option<Obj> needs { Mac } {
+    let s = watch(t, 0)?
+    let ns = (seconds * 1.0e9).to_u64()
+    Px.set_timer(s, Px.time_after(0, ns.to_i64()), ns, 0)
+    Px.resume(s)
+    .Some(s)
+}
+
+pub fn unwatch(mut slot: Option<Obj>) needs { Mac } {
+    if slot is .Some(s) {
+        Px.cancel(s)
+        Rt.release(s)
+    }
+    slot = .None
+}
+
+/// A source has stopped for good: only now may its descriptor go.
+@c_fn("keel_source_ended")
+pub fn source_ended(word: u64) {
+    provide { Px } {
+        let fd = Tag.of_word(word).fd
+        if fd >= 0 { let _ = Px.close(fd) }
+    }
+}

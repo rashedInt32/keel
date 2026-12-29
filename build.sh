@@ -1,18 +1,23 @@
 #!/bin/sh
 # build.sh            build build/Keel.app
 # build.sh install    build, then install the app to ~/Applications and `keel` to ~/.local/bin
-# build.sh icon       redraw assets/AppIcon.icns from tools/mkicon.swift
+# build.sh icon       redraw assets/AppIcon.icns from src/icon.blood
 #
-# Swift 5 language mode keeps the code free of concurrency annotations.
+# Needs the Blood compiler (`blood`, 0.0.25) and Apple's command line tools.
 set -e
 cd "$(dirname "$0")"
 ROOT=$(pwd)
 APP="$ROOT/build/Keel.app"
 BUNDLE_ID=io.github.rashedint32.keel
 
+if ! command -v blood > /dev/null; then
+  echo "build.sh: the Blood compiler is not on PATH (try ~/.blood/bin)" >&2
+  exit 1
+fi
+
 if [ "$1" = icon ]; then
   TMP=$(mktemp -d)
-  swiftc -O -o "$TMP/mkicon" tools/mkicon.swift -framework AppKit
+  blood build keel.icon.main -o "$TMP/mkicon"
   mkdir "$TMP/AppIcon.iconset"
   "$TMP/mkicon" "$TMP/AppIcon.iconset"
   iconutil -c icns -o assets/AppIcon.icns "$TMP/AppIcon.iconset"
@@ -24,8 +29,7 @@ fi
 
 rm -rf "$APP"
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
-swiftc -O -swift-version 5 -o "$APP/Contents/MacOS/Keel" Sources/*.swift \
-  -framework AppKit -framework QuartzCore -framework CoreText -framework ImageIO -framework CryptoKit
+blood build keel.main -o "$APP/Contents/MacOS/Keel"
 cp assets/Info.plist "$APP/Contents/Info.plist"
 [ -f assets/AppIcon.icns ] && cp assets/AppIcon.icns "$APP/Contents/Resources/AppIcon.icns"
 # Signing decides whether macOS remembers folder permissions. An ad-hoc signature is a

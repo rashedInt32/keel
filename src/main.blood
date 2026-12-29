@@ -1,0 +1,50 @@
+/// Launched by macOS this is the app; with arguments it is a test. See `options.blood`.
+namespace keel
+
+pub fn main() -> u8 {
+    provide { std.Unsafe } {
+        provide { std.sys.Host, Mac } {
+            let opts = try { parse_options(std.os.args())? } catch {
+                BadFlag { why } => {
+                    note(why)
+                    return 2
+                }
+            }
+            run_app(move opts)
+        }
+    }
+}
+
+priv fn run_app(move opts: Options) -> u8 needs { Mac, std.Unsafe, std.sys.Env, std.sys.Stdio } {
+    let pool = Rt.pool_push()
+    defer { if pool is .Some(p) { Rt.pool_pop(p) } }
+    // Held keys must repeat (hjkl). The accent popup would swallow them.
+    let defaults = Ns.dict(Ns.mut_dict_cls())
+    Ns.dict_set(defaults, Ns.number_b(Ns.number_cls(), false), ns("ApplePressAndHoldEnabled"))
+    Ns.register_defaults(Memory.standard().d, defaults)
+    // The debug hooks listen for these two. Until they do, a stray one must not end the app.
+    ignore_signal(SIGUSR1)
+    ignore_signal(SIGUSR2)
+
+    let app = shared_app()
+    let quiet = opts.setup.test_mode && (opts.no_activate || opts.setup.hidden)
+    let .Some(delegate_cls) = define_delegate() else {
+        note("cannot define the app's classes")
+        return 1
+    }
+    if !define_view() {
+        note("cannot define the app's classes")
+        return 1
+    }
+    let delegate = Ns.new_obj(delegate_cls)
+    let dir: Option<str> = match std.sys.Env.var("KEEL_DEBUG") {
+        .Some(d) => if d.starts_with("/") { .Some(d.clone()) } else { .None }
+        .None => .None
+    }
+    let state = App.new(Kit.load(), move opts, delegate, dir)
+    set_boxes(delegate_cls, std.hot.box_new<App>(move state), std.hot.box_new<Vec<Event>>([]))
+    Ak.set_delegate(app, .Some(delegate))
+    let _ = Ak.set_policy(app, if quiet { 1 } else { 0 })
+    Ak.run(app)
+    0
+}

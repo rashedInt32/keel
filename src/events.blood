@@ -1,0 +1,148 @@
+/// How the outside reaches the app's state.
+///
+/// All state is one `App` in one box. Every callback from macOS becomes an `Event`; `post` takes
+/// the app out of its box, handles the event and puts it back. AppKit often calls back while a
+/// handler is still running (a window becomes key inside `makeKeyAndOrderFront:`). Such an event
+/// finds the box empty, waits in the inbox and is handled right after.
+///
+/// What would run a nested event loop, or end the process, is not called from a handler at all.
+/// The handler leaves an `Effect`, and `post` carries it out with the app back in its box.
+namespace keel
+
+/// Where a newly opened folder goes: a tab of the window in front, a window of its own, or a tab
+/// of that window.
+@derive(Copy, Eq) pub enum Place { Tab, Window, TabOf { id: u64 } }
+
+@derive(Copy, Eq) pub enum Question { Dead, Failed, Stuck }
+
+pub enum Event {
+    WillLaunch
+    Launched
+    Open { targets: Vec<Target> }
+    Untitled
+    PickFolder { place: Place }
+    Picked { path: Option<str>, place: Place }
+    OpenRecent { path: str }
+    ClearRecent
+    ShouldClose { window: Obj }
+    WillClose { window: Obj }
+    Changed { window: Obj }
+    BecameKey { window: Obj }
+    ScaleChanged { window: Obj }
+    Resized { view: Obj }
+    Attached { view: Obj }
+    Input { view: Obj, keys: str }
+    KeyDown { view: Obj, key: Key }
+    KeyDone { view: Obj }
+    Insert { view: Obj, text: str }
+    Mark { view: Obj, text: str }
+    PlainKey { view: Obj }
+    Font { view: Obj, step: i64 }
+    Copy { view: Obj }
+    Paste { view: Obj }
+    Mouse { view: Obj, button: Button, act: Act, mods: u64, at: Point }
+    Scroll { view: Obj, by: Wheel, mods: u64, at: Point }
+    Dropped { view: Obj, targets: Vec<Target> }
+    Frame { view: Obj, now: f64 }
+    Blurred { view: Obj, on: bool }
+    Fired { tag: Tag }
+    Exited { id: u64, exit: Exit }
+    KillHard { pid: i32 }
+    AskStayed { id: u64, ask: Stay }
+    Answered { id: u64, question: Question, first: bool }
+    QuitTimeout { round: u64 }
+    ProbeTimeout
+    Discard { layer: Obj }
+    Test { step: Step }
+}
+
+pub enum Effect {
+    Blur { view: Obj, radius: i64 }
+    PickFolder { place: Place }
+    ReplyQuit { yes: bool }
+    Quit
+    Exit { code: i32 }
+    Type { view: Obj, text: str }
+    Beep
+}
+
+/// Handles `ev` now, or as soon as the handler that is running has finished.
+pub fn post(move ev: Event) needs { Mac, Hidden, std.Unsafe, std.sys.Fs, std.sys.Env, std.sys.Stdio } {
+    let (_, inbox) = boxes()
+    let q: Vec<Event> = std.hot.box_take<Vec<Event>>(inbox)
+    q.push(move ev)
+    std.hot.box_put<Vec<Event>>(inbox, move q)
+    pump()
+}
+
+/// Handles every waiting event, unless a handler further up is doing that already.
+pub fn pump() needs { Mac, Hidden, std.Unsafe, std.sys.Fs, std.sys.Env, std.sys.Stdio } {
+    let (app_box, inbox) = boxes()
+    let pool = Rt.pool_push()
+    defer { if pool is .Some(p) { Rt.pool_pop(p) } }
+    while true {
+        let app = match move std.hot.try_box_claim<App>(app_box) {
+            .Claimed(a) => a
+            .Busy | .Invalid => return
+        }
+        let effects = app.take_effects()
+        while effects.is_empty() {
+            let waiting: Vec<Event> = std.hot.box_take<Vec<Event>>(inbox)
+            let batch = std.mem.take(mut waiting)
+            std.hot.box_put<Vec<Event>>(inbox, move waiting)
+            if batch.is_empty() { break }
+            for e in move batch { app.handle(move e) }
+            effects = app.take_effects()
+        }
+        std.hot.box_put<App>(app_box, move app)
+        if effects.is_empty() { return }
+        for f in move effects { carry_out(move f) }
+    }
+}
+
+/// Reads the app, or answers `missing` when a handler has it.
+pub fn ask<R>(move missing: R, read: (App) -> R) -> R needs { Mac, std.Unsafe } {
+    let (app_box, _) = boxes()
+    match move std.hot.try_box_claim<App>(app_box) {
+        .Claimed(a) => {
+            let out = read(a)
+            std.hot.box_put<App>(app_box, move a)
+            out
+        }
+        .Busy | .Invalid => missing
+    }
+}
+
+/// The two boxes' handles live in the delegate class's extra bytes: the one place every callback
+/// can find without being told.
+pub fn boxes() -> (u64, u64) needs { Mac, std.Unsafe } {
+    let .Some(c) = Rt.get_class(c"KeelDelegate") else { return (0, 0) }
+    let words = Rt.class_extra(c)
+    (words.read_at(0), words.read_at(1))
+}
+
+pub fn set_boxes(c: Cls, app: u64, inbox: u64) needs { Mac, std.Unsafe } {
+    let words = Rt.class_extra(c)
+    words.write_at(0, app)
+    words.write_at(1, inbox)
+}
+
+/// Posts `ev` after `seconds`, from the main queue.
+pub fn later(seconds: f64, move ev: Event) needs { Mac } {
+    let id = std.hot.box_new<Event>(move ev)
+    Px.call_after(Px.time_after(0, (seconds * 1.0e9).to_i64()), Px.main_queue(), id, Calls.later_fired())
+}
+
+@c_fn("keel_later_fired")
+pub fn later_fired(id: u64) {
+    provide { std.Unsafe } {
+        provide { std.sys.Host, Mac, Hidden } { post(std.hot.box_into_inner<Event>(id)) }
+    }
+}
+
+@c_fn("keel_source_fired")
+pub fn source_fired(word: u64) {
+    provide { std.Unsafe } {
+        provide { std.sys.Host, Mac, Hidden } { post(Event.Fired { tag: Tag.of_word(word) }) }
+    }
+}

@@ -1,0 +1,373 @@
+/// Checks for the pure parts. No window, no nvim.
+namespace keel
+
+priv fn press(code: u16, chars: str, plain: str, mods: u64) -> str needs { Mac } {
+    key_notation(Key { code, mods, chars: chars.clone(), plain: plain.clone() }) ?? "(none)"
+}
+
+test "keys: named keys, chords, Option as Meta and the escaped less-than" {
+    provide { Mac } {
+        // Key codes are the US layout's; only the special ones matter to the mapping.
+        assert press(0, "a", "a", 0) == "a"
+        assert press(0, "A", "A", SHIFT) == "A"
+        assert press(43, "<", "<", SHIFT) == "<lt>"
+        assert press(53, "\u{1b}", "\u{1b}", 0) == "<Esc>"
+        assert press(36, "\r", "\r", 0) == "<CR>"
+        assert press(48, "\u{19}", "\u{19}", SHIFT) == "<S-Tab>"
+        assert press(49, " ", " ", 0) == " "
+        assert press(49, " ", " ", CONTROL) == "<C-Space>"
+        assert press(13, "\u{17}", "w", CONTROL) == "<C-w>"
+        assert press(33, "\u{1b}", "[", CONTROL) == "<C-[>"
+        assert press(33, "“", "[", OPTION) == "<M-[>"
+        assert press(0, "å", "a", OPTION) == "<M-a>"
+        assert press(0, "Å", "A", OPTION | SHIFT) == "<M-S-a>"
+        assert press(1, "s", "s", COMMAND) == "<D-s>"
+        assert press(33, "{", "{", COMMAND | SHIFT) == "<D-{>"
+        assert press(43, "<", "<", CONTROL | SHIFT) == "<C-lt>"
+        // Function and keypad flags come with the arrows and mean nothing here.
+        assert press(126, "\u{f700}", "\u{f700}", 0xa0_0000) == "<Up>"
+        assert press(124, "\u{f703}", "\u{f703}", CONTROL | 0x80_0000) == "<C-Right>"
+    }
+    assert input_text("a<b>|\\") == "a<lt>b>|\\"
+    assert mouse_modifiers(SHIFT | CONTROL | OPTION | COMMAND) == "SCAD"
+}
+
+test "guifont: names, sizes, flags and junk" {
+    let g = parse_guifont("JetBrainsMono_Nerd_Font:h18.5:b, Menlo:h14:i:w3")
+    assert g.len() == 2
+    assert g[0].name == "JetBrainsMono Nerd Font"
+    assert g[0].size == 18.5
+    assert g[0].bold && !g[0].italic
+    assert g[1] == FontSpec { name: "Menlo", size: 14.0, bold: false, italic: true }
+    assert parse_guifont("Menlo:h900")[0].size == MAX_SIZE
+    assert parse_guifont("Menlo:hx")[0].size == DEFAULT_SIZE
+    assert parse_guifont("").is_empty()
+    let f = FontSpec { name: "Menlo", size: 15.0, bold: true }
+    assert parse_guifont(f.guifont())[0] == f
+    assert FontSpec { name: "Menlo", size: 14.5 }.guifont() == "Menlo:h14.5"
+}
+
+test "fonts: a name CoreText does not know is not Helvetica" {
+    provide { Mac } {
+        assert font_exists("Menlo")
+        assert !font_exists("No Such Font 12345")
+        let f = pick_font("No Such Font 12345:h17")
+        assert f.size == 17.0 && font_exists(f.name)
+        assert pick_font("No Such Font 12345:h17,Menlo:h13") == FontSpec { name: "Menlo", size: 13.0 }
+    }
+}
+
+// MARK: the model
+
+/// Runs one redraw event on `m`, its arguments written by `fill`.
+priv fn event(mut m: Model, name: view str, fill: (mut msgpack.Writer) -> ()) -> bool {
+    let w = msgpack.Writer.new()
+    fill(mut w)
+    let d = try { msgpack.Doc.decode(w.view_of())? } catch { msgpack.Error { .. } => return false }
+    m.apply(name, d, d.root())
+}
+
+priv fn ints(mut m: Model, name: view str, args: [i64]) -> bool {
+    event(mut m, name) { mut w =>
+        w.write_array_len(args.len().to_u32())
+        for a in args { w.write_int64(a) }
+    }
+}
+
+/// `grid_line` with cells given as (text, repeat).
+priv fn line(mut m: Model, grid: i64, row: i64, cells: [(str, i64)]) {
+    let _ = event(mut m, "grid_line") { mut w =>
+        w.write_array_len(4)
+        w.write_int64(grid)
+        w.write_int64(row)
+        w.write_int64(0)
+        w.write_array_len(cells.len().to_u32())
+        for c in cells {
+            w.write_array_len(3)
+            w.write_str_header(c.0.len().to_u32())
+            w.write_raw_bytes(c.0)
+            w.write_int64(0)
+            w.write_int64(c.1)
+        }
+    }
+}
+
+priv fn row_text(m: Model, grid: i64, row: u64) -> str {
+    let i = m.find(grid) ?? return "(no grid)"
+    let out = ""
+    for c in m.grids[i].cells[row] {
+        out.push("[")
+        out.push(m.clusters.text(c.text))
+        out.push("]")
+    }
+    out
+}
+
+test "model: lines, wide characters and clusters" {
+    let m = Model {}
+    let _ = ints(mut m, "grid_resize", [2, 6, 2])
+    line(mut m, 2, 0, [("a", 1), ("漢", 1), ("", 1), ("b", 2)])
+    assert row_text(m, 2, 0) == "[a][漢][][b][b][ ]"
+    line(mut m, 2, 1, [("e\u{301}", 1), ("x", 1), ("e\u{301}", 1)])
+    assert row_text(m, 2, 1) == "[e\u{301}][x][e\u{301}][ ][ ][ ]"
+    assert m.grids[0].cells[1][0] == m.grids[0].cells[1][2]
+}
+
+test "model: hostile sizes, rows, regions and counts are survived" {
+    let m = Model {}
+    let _ = ints(mut m, "grid_resize", [2, 6, 2])
+    line(mut m, 2, 0, [("a", 1)])
+    let _ = ints(mut m, "grid_resize", [3, 999_999, 999_999])
+    assert m.find(3) is .None
+    line(mut m, 2, 9, [("x", 1)])
+    let _ = ints(mut m, "grid_scroll", [2, 1, 0, 4, 1, 1])
+    assert row_text(m, 2, 0) == "[a][ ][ ][ ][ ][ ]"
+    let _ = ints(mut m, "grid_scroll", [2, 0, 2, 0, 6, std.i64.MIN])
+    line(mut m, 2, 1, [("z", std.i64.MAX)])
+    assert row_text(m, 2, 1) == "[z][z][z][z][z][z]"
+    let _ = ints(mut m, "win_viewport", [2, 0, 0, 0, 0, 0, 0, std.i64.MIN])
+    let _ = ints(mut m, "win_viewport", [2, 0, 0, 0, 0, 0, 0, std.i64.MIN])
+    let _ = ints(mut m, "win_float_pos", [2, 0, 0, 0, 0, 0, 0, 0, std.i64.MAX, std.i64.MAX, std.i64.MIN])
+    assert m.grids[0].kind == .Float
+}
+
+test "model: a scroll moves rows and keeps the ones it uncovers for nvim to redraw" {
+    let m = Model {}
+    let _ = ints(mut m, "grid_resize", [2, 1, 3])
+    line(mut m, 2, 0, [("a", 1)])
+    line(mut m, 2, 1, [("b", 1)])
+    line(mut m, 2, 2, [("c", 1)])
+    let _ = ints(mut m, "grid_scroll", [2, 0, 3, 0, 1, 1])
+    assert row_text(m, 2, 0) == "[b]" && row_text(m, 2, 1) == "[c]" && row_text(m, 2, 2) == "[c]"
+    let _ = ints(mut m, "grid_scroll", [2, 0, 3, 0, 1, -1])
+    assert row_text(m, 2, 1) == "[b]" && row_text(m, 2, 2) == "[c]"
+}
+
+test "model: options, modes and flush" {
+    let m = Model {}
+    let _ = event(mut m, "option_set") { mut w =>
+        w.write_array_len(2)
+        w.write_str_header(7)
+        w.write_raw_bytes("guifont")
+        w.write_str_header(9)
+        w.write_raw_bytes("Menlo:h14")
+    }
+    assert m.guifont == "Menlo:h14" && m.options_dirty
+    let _ = event(mut m, "mode_change") { mut w =>
+        w.write_array_len(2)
+        w.write_str_header(6)
+        w.write_raw_bytes("visual")
+        w.write_int64(1)
+    }
+    assert m.mode_name == "visual" && m.mode_at == 1
+    assert ints(mut m, "flush", [])
+    assert !ints(mut m, "busy_start", [])
+    assert m.busy
+}
+
+priv fn as_int(v: f64) -> Option<i64> {
+    let w = msgpack.Writer.new()
+    w.write_f64(v)
+    let d = try { msgpack.Doc.decode(w.view_of())? } catch { msgpack.Error { .. } => return .None }
+    int_of(d, d.root())
+}
+
+test "values: NaN and huge doubles are not integers, and a handle unwraps" {
+    assert as_int(0.0 / 0.0) is .None
+    assert as_int(1e300) is .None
+    assert as_int(3.9) == .Some(3)
+    let d = msgpack.Doc.decode([0xd4, 0x01, 0x2a])?
+    assert int_of(d, d.root()) == .Some(42)
+}
+
+// MARK: paths from outside
+
+test "paths: folders and files pass, everything else is refused" {
+    provide { std.sys.Host, Mac } {
+        assert validate_path("/usr/bin") == .Some(Target.Folder { path: "/usr/bin" })
+        assert validate_path("/bin/sh") == .Some(Target.File { path: "/bin/sh" })
+        assert validate_path("/no/such/place-keel") is .None
+        assert validate_path("/dev/null") is .None
+        assert validate_path("/usr/bin/../bin") == .Some(Target.Folder { path: "/usr/bin" })
+        assert validate_path("/tmp") == .Some(Target.Folder { path: "/private/tmp" })
+        assert validate_path("") is .None && validate_path("/usr\0/bin") is .None
+        let web = Ns.file_url(Ns.url_cls(), ns("/usr/bin"))
+        assert validate_url(web) == .Some(Target.Folder { path: "/usr/bin" })
+        assert folder_name("/a/b/") == "b" && folder_name("/") == "/" && parent_folder("/a/b") == "/a"
+    }
+}
+
+test "paths: control characters are refused" {
+    provide { std.sys.Host, Mac } {
+        let t = std.r#test.TempDir.with_prefix("keel-paths")?
+        defer t.close()?
+        let odd = t.join("odd\nx")?
+        std.sys.write_text(odd, "")?
+        let plain = t.join("plain")?
+        std.sys.write_text(plain, "")?
+        assert validate_path(odd) is .None
+        assert validate_path(plain) is .Some(_)
+    }
+}
+
+// MARK: shell environment
+
+test "env: the block between the marks, and only that" {
+    let good = "motd noise\n$BEGIN_MARK\0PATH=/a:/b\0MULTI=line1\nline2\0EMPTY=\0bad key=1\0=x\0$END_MARK\0trailing"
+    let .Some(env) = parse_env(good) else { assert false; return }
+    assert env.lookup("PATH") == .Some("/a:/b")
+    assert env.lookup("MULTI") == .Some("line1\nline2")
+    assert env.lookup("EMPTY") == .Some("")
+    assert env.len() == 3
+    assert parse_env("PATH=/a\0") is .None
+    assert parse_env("$BEGIN_MARK\0A=1\0$END_MARK\0") is .None
+    assert parse_env("") is .None
+}
+
+test "env: terminal variables are dropped and nvim is found" {
+    let e: Map<str, str> = Map.new()
+    for kv in [("PATH", "/a"), ("TERM", "xterm"), ("REX_BLOCK", "b"), ("TMUX_PANE", "1"), ("HOME", "/h"), ("NVIM", "s")] {
+        e.insert(kv.0.clone(), kv.1.clone())
+    }
+    let c = clean_env(move e)
+    assert c.len() == 2 && c.lookup("PATH") == .Some("/a") && c.lookup("HOME") == .Some("/h")
+    provide { Mac } {
+        let nowhere: Map<str, str> = Map.new()
+        nowhere.insert("PATH", "/nowhere")
+        assert find_nvim(nowhere) is .Some(_)
+    }
+}
+
+// MARK: what Keel remembers is read back as untrusted
+
+test "memory: hostile stored values, caps, colours and order" {
+    provide { std.sys.Host, Mac } {
+        let suite = "io.github.rashedint32.keel.selftest"
+        let d = Ns.new_suite(Ns.alloc(Ns.defaults_cls()), ns(suite))
+        Ns.remove_domain(d, ns(suite))
+        let m = Memory { d }
+        let n = Ns.number_cls()
+        Ns.store(d, ns_array([ns("relative/path"), ns("/dev/null"), ns("/usr/bin/../bin"), ns("/no/such"),
+            ns("/tmp"), Ns.number(n, 42), ns("/usr/bin")]), ns("recentFolders"))
+        assert m.recents() == ["/usr/bin", "/private/tmp"]
+        assert m.stored_recents().len() == 5
+        let groups = ns_array([])
+        for _i in 0..500 { Ns.array_add(groups, ns_array([ns("/usr/bin"), ns("/usr/lib")])) }
+        Ns.array_add(groups, Ns.number(n, 7))
+        Ns.store(d, groups, ns("openFolders"))
+        assert m.open_groups() == [["/usr/bin", "/usr/lib"]]
+        Ns.store(d, ns_array([Ns.number(n, 0x1000000), Ns.number(n, -1)]), ns("colors"))
+        assert m.colors() is .None
+        m.set_colors(Colors { bg: 0x011627, fg: 0xd6deeb })
+        assert m.colors() == .Some(Colors { bg: 0x011627, fg: 0xd6deeb })
+        m.note_recent("/usr/lib")
+        assert m.recents()[0] == "/usr/lib"
+        m.clear_recents()
+        assert m.recents().is_empty()
+        Ns.remove_domain(d, ns(suite))
+        Rt.release(d)
+    }
+}
+
+// MARK: what arrives broken
+
+/// Numbers that break careless arithmetic, mixed with ordinary ones.
+priv const NASTY: [i64; 12] = [0, 1, 2, 3, 5, 7, -1, -2, 4000, 2147483648, std.i64.MAX, std.i64.MIN]
+
+test "model: random events with hostile numbers never stop it" (seed: u64) {
+    let names: Vec<str> = ["grid_line", "grid_scroll", "grid_resize", "grid_clear", "grid_destroy", "grid_cursor_goto", "win_pos",
+        "win_float_pos", "msg_set_pos", "win_hide", "win_close", "win_viewport", "win_viewport_margins",
+        "default_colors_set", "hl_attr_define", "mode_info_set", "mode_change", "option_set", "flush", "unheard_of"]
+    let m = Model {}
+    let x = seed * 7919 + 1
+    for _i in 0..4000 {
+        let args: Vec<i64> = []
+        for _k in 0..11 {
+            x = next_random(x)
+            // Mostly small, so grids exist and events reach them.
+            args.push(if x % 3 == 0 { NASTY[(x >> 8) % 12] } else { ((x >> 8) % 9).to_i64() })
+        }
+        x = next_random(x)
+        let name = names[x % names.len()].clone()
+        let keep = (x >> 16) % 12
+        let _ = ints(mut m, name, args.view_of()[0..std.num.min(keep, 11)])
+        for g in m.grids {
+            assert g.cells.len() == g.rows.to_u64() && g.dirty.len() == g.rows.to_u64()
+        }
+    }
+}
+
+@overflow(wrap)
+priv fn next_random(x: u64) -> u64 {
+    let a = x ^ (x << 13)
+    let b = a ^ (a >> 7)
+    b ^ (b << 17)
+}
+
+test "nvim: what it is slow to read is kept and arrives whole" {
+    provide { std.Unsafe } {
+        provide { std.sys.Host, Mac } {
+            // `cat` hands back what it got, once somebody reads it. Until then its pipes fill up.
+            let child = match start("/bin/cat", [], .None, process_env(), false) {
+                .Ok(c) => c
+                .Err(_) => { assert false; return }
+            }
+            let nv = Nvim.new(1)
+            nv.pid = child.pid
+            nv.to = child.to
+            nv.running = true
+            let big = ""
+            for i in 0..60000u64 { big.push("line $i\n") }
+            nv.input(big)
+            assert nv.unsent.len() > 0
+            nv.input("last")
+            let got: Vec<u8> = []
+            let buf: Vec<u8> = []
+            let docs: Vec<msgpack.Doc> = []
+            for _turn in 0..200000 {
+                if nv.unsent.len() > 0 { nv.flush_unsent() }
+                if read_some(child.from, mut buf) is .Bytes {
+                    got.push_bytes(buf)
+                    let r = msgpack.Reader.with_options(got, wire_limits())?
+                    let whole: u64 = 0
+                    while (try r.skip_value()).is_ok() && !r.is_empty() { whole += 1 }
+                    if whole == 1 && r.is_empty() { break }
+                }
+            }
+            let at: u64 = 0
+            while at < got.len() {
+                let r = msgpack.Reader.with_options(got.view_of()[at..], wire_limits())?
+                r.skip_value()?
+                docs.push(msgpack.Doc.decode_with(got.view_of()[at..at + r.pos()], wire_limits())?)
+                at += r.pos()
+            }
+            nv.signal(SIGKILL)
+            assert docs.len() == 2
+            for i in 0..2u64 {
+                let d = docs[i].clone()
+                let .Some(params) = d.at(d.root(), 2) else { assert false; return }
+                let .Some(text) = d.at(params, 0) else { assert false; return }
+                assert str_of(d, text) == .Some(if i == 0 { big.clone() } else { "last" })
+            }
+            nv.hang_up()
+            close_fd(child.from)
+            close_fd(child.err)
+        }
+    }
+}
+
+test "text: the tail of nvim's last words starts on a whole character" {
+    assert last_chars("abc", 5) == "abc"
+    assert last_chars("aé漢z", 2) == "z"
+    assert last_chars("aé漢z", 4) == "漢z"
+}
+
+test "flags: what tests pass, and what is refused" {
+    let o = parse_options(["--hidden", "--frame", "10,20,3,4", "--keys", "0.4:100:20:a:b", "--quit-at", "1.5", "--", "-u", "x"])?
+    assert o.setup.test_mode && o.setup.hidden
+    assert o.frame == .Some(Rect.new(3.0, 4.0, 10.0, 20.0))
+    assert o.steps.len() == 3 && o.nvim_args == ["-u", "x"]
+    assert o.steps[0].step is .Keys { keys: "a:b", count: 20, .. }
+    assert !parse_options([])?.setup.test_mode
+    assert (try parse_options(["--nope"])).is_err() && (try parse_options(["--cwd"])).is_err()
+}

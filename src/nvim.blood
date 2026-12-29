@@ -1,0 +1,210 @@
+/// Runs `nvim --embed` and speaks msgpack-RPC over its stdin and stdout.
+namespace keel
+
+/// What a finished request means to Keel.
+@derive(Copy, Eq)
+pub enum Reply { Channel, Script, Attached, Tunables, Alive, Stayed { ask: Stay } }
+
+/// Who wants to know that nvim carried on after a close request.
+@derive(Copy, Eq) pub enum Stay { Quit, Test }
+
+pub struct Nvim {
+    pub id: u64          // this nvim among all that ran; sources and timers name it
+    pub pid: i32 = 0
+    pub running: bool = false
+    /// The last lines nvim wrote to stderr. Shown when it dies.
+    pub err_tail: str = ""
+    priv to: i32 = -1
+    priv output: Option<Obj> = .None
+    priv errors: Option<Obj> = .None
+    priv exit: Option<Obj> = .None
+    priv writable: Option<Obj> = .None
+    priv unsent: Vec<u8> = []
+    priv buf: Vec<u8> = []
+    priv framer: msgpack.Framer
+    priv next: u64 = 1
+    priv waiting: Map<u64, Reply> = Map.new()
+}
+
+/// Lengths come off the wire. These caps hold for any screen, and text is decoded leniently.
+priv fn wire_limits() -> msgpack.Options {
+    msgpack.Options {
+        max_bytes: 512 * 1024 * 1024, max_elements: 64_000_000, max_depth: 64, max_array_len: 16_000_000,
+        max_map_len: 1_000_000, max_string_bytes: 256 * 1024 * 1024, validate_utf8: false, decode_timestamps: false,
+    }
+}
+
+pub fn Nvim.new(id: u64) -> Nvim {
+    Nvim { id, framer: msgpack.Framer.with_options(msgpack.FramerOptions { decode: wire_limits() }) }
+}
+
+pub fn Nvim.start(mut nv: Nvim, path: str, args: Vec<str>, cwd: str, env: Map<str, str>) -> Result<(), str> needs { Mac } {
+    let all: Vec<str> = ["--embed"]
+    all.append_cloned(args)
+    let child = match start(path, all, .Some(cwd.clone()), env, false) {
+        .Ok(c) => c
+        .Err(why) => return .Err(why.clone())
+    }
+    nv.pid = child.pid
+    nv.to = child.to
+    nv.running = true
+    nv.output = watch(Tag { watch: .Output, id: nv.id, fd: child.from }, child.from.to_u64())
+    nv.errors = watch(Tag { watch: .Errors, id: nv.id, fd: child.err }, child.err.to_u64())
+    nv.exit = watch(Tag { watch: .Exit, id: nv.id, fd: -1 }, child.pid.to_u64())
+    .Ok(())
+}
+
+/// Complete messages that have arrived, in order.
+pub fn Nvim.receive(mut nv: Nvim, fd: i32) -> Vec<msgpack.Doc> needs { Mac, std.Unsafe } {
+    let out: Vec<msgpack.Doc> = []
+    // A big redraw arrives in many reads. A few at a time, so keys and frames keep their turn.
+    for _i in 0..8 {
+        match read_some(fd, mut nv.buf) {
+            .Nothing => break
+            .End => {
+                unwatch(mut nv.output)
+                break
+            }
+            .Bytes => {
+                let at: u64 = 0
+                while at < nv.buf.len() {
+                    match nv.framer.feed(nv.buf.view_of()[at..]) {
+                        .Value { span, consumed } => {
+                            let bytes = nv.framer.value(nv.buf.view_of()[at..], span)
+                            if (try msgpack.Doc.decode_with(bytes, wire_limits())).ok() is .Some(d) { out.push(d.clone()) }
+                            at += consumed
+                        }
+                        .NeedMore => break
+                        .Invalid { .. } | .Eof => {
+                            // Not msgpack: drop what is buffered and pick up at the next read.
+                            nv.framer.reset()
+                            break
+                        }
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+pub fn Nvim.receive_errors(mut nv: Nvim, fd: i32) needs { Mac, std.Unsafe } {
+    match read_some(fd, mut nv.buf) {
+        .Nothing => {}
+        .End => unwatch(mut nv.errors)
+        .Bytes => {
+            nv.err_tail.push(std.text.from_utf8_lossy(nv.buf))
+            nv.err_tail = last_chars(nv.err_tail, 2000)
+        }
+    }
+}
+
+/// The last `n` bytes of `s`, or a little less where that would cut a character.
+pub fn last_chars(s: str, n: u64) -> str {
+    if s.len() <= n { return s.clone() }
+    let from = s.len() - n
+    while !s.is_char_boundary(from) { from += 1 }
+    s[from..].clone()
+}
+
+/// Which request a response answers.
+pub fn Nvim.answered(mut nv: Nvim, id: u64) -> Option<Reply> { nv.waiting.remove(id) }
+
+priv fn Nvim.send(mut nv: Nvim, bytes: [u8]) needs { Mac, std.Unsafe } {
+    if !nv.running { return }
+    if nv.unsent.len() > 0 {
+        nv.unsent.push_bytes(bytes)
+        return
+    }
+    let done = write_some(nv.to, bytes) ?? return
+    if done == bytes.len() { return }
+    // nvim is not reading. Keep the rest and go on once there is room.
+    nv.unsent.push_bytes(bytes[done..])
+    let fd = Px.fcntl(nv.to, 67, 0)  // F_DUPFD_CLOEXEC: the source closes its own copy
+    if fd >= 0 { nv.writable = watch(Tag { watch: .Writable, id: nv.id, fd }, fd.to_u64()) }
+}
+
+pub fn Nvim.flush_unsent(mut nv: Nvim) needs { Mac, std.Unsafe } {
+    match write_some(nv.to, nv.unsent) {
+        .Some(n) => nv.unsent.consume(n)
+        .None => nv.unsent.clear()
+    }
+    if nv.unsent.is_empty() { unwatch(mut nv.writable) }
+}
+
+/// Fire and forget. nvim runs API methods sent as notifications too. `fill` writes the
+/// parameters as one array.
+pub fn Nvim.notify(mut nv: Nvim, method: view str, fill: (mut msgpack.Writer) -> ()) needs { Mac, std.Unsafe } {
+    let w = msgpack.Writer.new()
+    w.write_array_len(3)
+    w.write_int64(2)
+    put(mut w, method)
+    fill(mut w)
+    nv.send(w.view_of())
+}
+
+pub fn Nvim.request(mut nv: Nvim, method: view str, reply: Option<Reply>, fill: (mut msgpack.Writer) -> ()) needs { Mac, std.Unsafe } {
+    let id = nv.next
+    nv.next += 1
+    if reply is .Some(r) { nv.waiting.insert(id, r) }
+    let w = msgpack.Writer.new()
+    w.write_array_len(4)
+    w.write_int64(0)
+    w.write_uint64(id)
+    put(mut w, method)
+    fill(mut w)
+    nv.send(w.view_of())
+}
+
+/// nvim asked us something. Keel implements no methods.
+pub fn Nvim.refuse(mut nv: Nvim, id: u64) needs { Mac, std.Unsafe } {
+    let w = msgpack.Writer.new()
+    w.write_array_len(4)
+    w.write_int64(1)
+    w.write_uint64(id)
+    put(mut w, "not supported")
+    w.write_nil()
+    nv.send(w.view_of())
+}
+
+pub fn put(mut w: msgpack.Writer, s: view str) {
+    w.write_str_header(s.len().to_u32())
+    w.write_raw_bytes(s)
+}
+
+pub fn Nvim.input(mut nv: Nvim, keys: str) needs { Mac, std.Unsafe } {
+    nv.notify("nvim_input") { mut w =>
+        w.write_array_len(1)
+        put(mut w, keys)
+    }
+}
+
+pub fn Nvim.command(mut nv: Nvim, line: str) needs { Mac, std.Unsafe } {
+    nv.notify("nvim_command") { mut w =>
+        w.write_array_len(1)
+        put(mut w, line)
+    }
+}
+
+pub fn Nvim.signal(nv: Nvim, sig: i32) needs { Mac } {
+    if nv.running { let _ = Px.kill(nv.pid, sig) }
+}
+
+/// Has it ended? Its exit, the one time it is there to collect.
+pub fn Nvim.collect(mut nv: Nvim) -> Option<Exit> needs { Mac } {
+    if !nv.running { return .None }
+    let e = reap(nv.pid)?
+    nv.running = false
+    unwatch(mut nv.exit)
+    .Some(e)
+}
+
+/// Stops listening and hangs up. The process itself is left to whoever holds its pid.
+pub fn Nvim.hang_up(mut nv: Nvim) needs { Mac } {
+    unwatch(mut nv.output)
+    unwatch(mut nv.errors)
+    unwatch(mut nv.writable)
+    unwatch(mut nv.exit)
+    close_fd(nv.to)
+    nv.to = -1
+}

@@ -1,0 +1,63 @@
+/// Paths from outside. Open events and drops can come from any app.
+namespace keel
+
+@derive(Eq) pub enum Target { Folder { path: str }, File { path: str } }
+
+/// Accepts only real local paths, fully resolved, with no control characters. The result is a
+/// working directory or one argument to nvim, never part of a command string.
+pub fn validate_path(path: str) -> Option<Target> needs { Mac, std.sys.Fs } {
+    if path.is_empty() || path.contains("\0") { return .None }
+    let p = real_path(path)?
+    if !p.starts_with("/") || !sane_path(p) { return .None }
+    // Folders and regular files only. A FIFO or a device would hang nvim in open(2).
+    let st = try { std.sys.Fs.stat(p)? } catch { std.sys.IoError { .. } => return .None }
+    match st.kind {
+        .Dir => .Some(Target.Folder { path: p })
+        .File => .Some(Target.File { path: p })
+        _ => .None
+    }
+}
+
+/// `realpath`, with every symlink resolved, /tmp and /var included.
+priv fn real_path(path: str) -> Option<str> needs { Mac } {
+    let out: Vec<u8> = Vec.zeroed_u8(1025)
+    let found = provide { std.mem.Arena } {
+        let c = try { std.ffi.CStr.from_str(path)? } catch { std.Malformed { .. } => return .None }
+        Px.realpath(c, mut out) is .Some(_)
+    }
+    if !found { return .None }
+    let end = out.view_of().find_byte(0, out.len(), 0)
+    (try out.to_str_range(0, end)).ok()
+}
+
+/// Short enough for a path, and free of control characters.
+pub fn sane_path(p: str) -> bool {
+    if p.len() >= 4096 { return false }
+    let bytes: [u8] = p
+    for b in bytes {
+        if b < 0x20 || b == 0x7f { return false }
+    }
+    true
+}
+
+/// The target an `NSURL` names. Only file URLs pass.
+pub fn validate_url(url: Obj) -> Option<Target> needs { Mac, std.sys.Fs } {
+    if !Ns.is_file_url(url) { return .None }
+    let .Some(p) = Ns.url_path(url) else { return .None }
+    validate_path(text_of(p))
+}
+
+pub fn folder_name(p: str) -> str {
+    let parts = p.split("/")
+    let i = parts.len()
+    while i > 0 {
+        i -= 1
+        if !parts[i].is_empty() { return parts[i].clone() }
+    }
+    "/"
+}
+
+pub fn parent_folder(p: str) -> str {
+    let up = std.path.parent(p) ?? "/"
+    if up.is_empty() { "/" } else { up }
+}

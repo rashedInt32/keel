@@ -1,0 +1,117 @@
+/// The user's environment. A Dock or hotkey launch has almost none: no Homebrew, no node, no
+/// keys the user's tools expect. One login-shell probe per app launch fills that in. The result
+/// lives in memory only. It is never logged and never written to disk.
+namespace keel
+
+pub const BEGIN_MARK: str = "__KEEL_ENV_BEGIN__"
+pub const END_MARK: str = "__KEEL_ENV_END__"
+
+/// A fixed command. Nothing from outside is spliced into it.
+pub const PROBE: str = "printf '%s\\0' __KEEL_ENV_BEGIN__; /usr/bin/env -0; printf '%s\\0' __KEEL_ENV_END__"
+
+/// Seconds. Normally the probe takes a fraction of one. The long limit is for the first launch:
+/// if a shell startup file lives in Documents, macOS asks for folder access and holds the shell
+/// until the answer. nvim would be held by the same question anyway.
+pub const PROBE_LIMIT: f64 = 10.0
+
+pub fn process_env() -> Map<str, str> needs { std.sys.Env } {
+    let out: Map<str, str> = Map.new()
+    for kv in move std.sys.Env.vars() { out.insert(kv.0.clone(), kv.1.clone()) }
+    out
+}
+
+/// The account's login shell, when it is one the system lists. Otherwise zsh.
+pub fn login_shell() -> str needs { Mac, std.Unsafe, std.sys.Fs } {
+    let zsh = "/bin/zsh"
+    let .Some(pw) = Px.passwd(Px.uid()) else { return zsh }
+    let at = pw.read().shell
+    if at == 0 { return zsh }
+    let shell = c_text(at)
+    let listed = try { std.sys.Fs.read_text("/etc/shells")? } catch { std.sys.IoError { .. } | std.Malformed { .. } => return zsh }
+    for line in listed.lines() {
+        if line.trim() == shell && executable(shell) { return shell }
+    }
+    zsh
+}
+
+/// The NUL-terminated text at `at`.
+pub fn c_text(at: u64) -> str needs { std.Unsafe } {
+    let p = std.ffi.Ptr.from_raw<u8>(at)
+    let out: Vec<u8> = []
+    let i: u64 = 0
+    while i < 4096 && p.read_at(i) != 0 {
+        out.push(p.read_at(i))
+        i += 1
+    }
+    std.text.from_utf8_lossy(out)
+}
+
+pub fn executable(path: str) -> bool needs { Mac } {
+    provide { std.mem.Arena } {
+        let c = try { std.ffi.CStr.from_str(path)? } catch { std.Malformed { .. } => return false }
+        Px.access(c, 1) == 0
+    }
+}
+
+/// Reads the NUL-separated `env -0` block between the two marks. Anything the shell printed
+/// before or after is ignored.
+pub fn parse_env(bytes: [u8]) -> Option<Map<str, str>> {
+    let parts: Vec<str> = []
+    let at: u64 = 0
+    while at <= bytes.len() {
+        let end = bytes.find_byte(at, bytes.len(), 0)
+        parts.push(std.text.from_utf8_lossy(bytes[at..end]))
+        at = end + 1
+    }
+    let from = parts.find_index { p => p.ends_with(BEGIN_MARK) }?
+    let to = from
+    for i in from + 1..parts.len() {
+        if parts[i] == END_MARK { to = i }
+    }
+    if to == from { return .None }
+    let out: Map<str, str> = Map.new()
+    for i in from + 1..to {
+        let entry = parts[i].clone()
+        let eq = entry.find("=") ?? continue
+        let key = entry[..eq].clone()
+        if env_name(key) { out.insert(move key, entry[eq + 1..].clone()) }
+    }
+    if (out.lookup("PATH") ?? "").is_empty() { return .None }
+    .Some(out)
+}
+
+priv fn env_name(key: str) -> bool {
+    let bytes: [u8] = key
+    if bytes.len() == 0 || (bytes[0] >= '0' && bytes[0] <= '9') { return false }
+    for b in bytes {
+        let ok = b == '_' || (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9')
+        if !ok { return false }
+    }
+    true
+}
+
+/// What a failed probe falls back on.
+pub fn fallback_env() -> Map<str, str> needs { std.sys.Env } {
+    let e = process_env()
+    let path = e.lookup("PATH") ?? "/usr/bin:/bin:/usr/sbin:/sbin"
+    e.insert("PATH", "/opt/homebrew/bin:/usr/local/bin:$path")
+    e
+}
+
+/// nvim runs in a window here, not in a terminal. Drop what says otherwise.
+pub fn clean_env(move env: Map<str, str>) -> Map<str, str> {
+    let drop: Vec<str> = ["TERM_PROGRAM", "TERM_PROGRAM_VERSION", "TERM", "COLORTERM", "NVIM", "NVIM_LISTEN_ADDRESS",
+        "PWD", "OLDPWD", "SHLVL", "_"]
+    env.filter { k, _v =>
+        !drop.contains(k) && !k.starts_with("REX_") && !k.starts_with("TMUX") && !k.starts_with("ZMX")
+    }
+}
+
+pub fn find_nvim(env: Map<str, str>) -> Option<str> needs { Mac } {
+    let dirs = (env.lookup("PATH") ?? "").split(":")
+    dirs.append_move(["/opt/homebrew/bin", "/usr/local/bin", "/usr/bin"])
+    for d in dirs {
+        if d.starts_with("/") && executable("$d/nvim") { return .Some("$d/nvim") }
+    }
+    .None
+}
